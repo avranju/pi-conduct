@@ -4,33 +4,77 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ConductConfig } from "./schemas.js";
 import { DEFAULT_CONFIG, DEFAULT_LIVE_OUTPUT_KEYBINDING } from "./schemas.js";
 import { normalizeKeybindingList } from "./keybindings.js";
+import { projectConfigPath, userConfigPath } from "./consent.js";
 
 // --- Config Loading (§4) ---
 
-export function findConfigFiles(cwd: string, agentDir = getAgentDir(), projectTrusted = true): string[] {
+/**
+ * The two decisions that gate repository configuration, kept together so the boundary can require
+ * both rather than trusting a caller to combine them.
+ *
+ * Neither alone is enough. Pi's project trust does not cover `.pi/conduct/config.json`, so a
+ * repository can be reported as trusted while holding nothing but that file. Conversely, Conduct's
+ * own saved consent outlives a Pi trust denial: the user may have approved the repository earlier,
+ * or approved a different checkout, and a later `--no-approve` or `defaultProjectTrust: "never"`
+ * must still win.
+ */
+export interface ProjectConfigAccess {
+  /** Pi's project trust for this repository. */
+  projectTrusted: boolean;
+  /** The user approved this repository's Conduct configuration. */
+  projectConsent: boolean;
+}
+
+/** Whether repository configuration may be read: both decisions, or neither path is taken. */
+export function allowsProjectConfig(access: ProjectConfigAccess): boolean {
+  return access.projectTrusted && access.projectConsent;
+}
+
+/**
+ * Config files to read, in precedence order.
+ *
+ * The repository config is opt-in through `access`, which requires both Pi trust and Conduct
+ * consent. The default denies it, so a caller that passes nothing fails closed.
+ */
+export function findConfigFiles(
+  cwd: string,
+  agentDir = getAgentDir(),
+  access: ProjectConfigAccess = { projectTrusted: false, projectConsent: false },
+): string[] {
   return [
-    path.join(agentDir, "conduct", "config.json"),
-    ...(projectTrusted ? [path.join(cwd, ".pi", "conduct", "config.json")] : []),
+    userConfigPath(agentDir),
+    ...(allowsProjectConfig(access) ? [projectConfigPath(cwd)] : []),
   ].filter((candidate) => fs.existsSync(candidate));
 }
 
 export interface LoadConfigResult {
   config: ConductConfig;
   warnings: string[];
+  /** Files actually read, in precedence order. The repository config appears only when allowed. */
   configPaths: string[];
 }
 
-export function loadConfig(cwd: string, agentDir = getAgentDir(), projectTrusted = true): LoadConfigResult {
-  const configPaths = findConfigFiles(cwd, agentDir, projectTrusted);
+export function loadConfig(
+  cwd: string,
+  agentDir = getAgentDir(),
+  access: ProjectConfigAccess = { projectTrusted: false, projectConsent: false },
+): LoadConfigResult {
+  const configPaths = findConfigFiles(cwd, agentDir, access);
   const warnings: string[] = [];
-  if (!projectTrusted && fs.existsSync(path.join(cwd, ".pi", "conduct", "config.json"))) {
-    warnings.push("Ignoring project Conduct config until the repository is trusted by Pi");
+  const hasProjectConfig = fs.existsSync(projectConfigPath(cwd));
+  if (hasProjectConfig && !allowsProjectConfig(access)) {
+    // Name every missing decision: saved Conduct consent must not quietly override a Pi denial.
+    const missing = [
+      ...(access.projectTrusted ? [] : ["the repository is not trusted by Pi"]),
+      ...(access.projectConsent ? [] : ["it lacks explicit Conduct consent for this repository"]),
+    ];
+    warnings.push(`Ignoring ${projectConfigPath(cwd)}: ${missing.join("; ")}`);
   }
   let config = structuredClone(DEFAULT_CONFIG);
 
   if (configPaths.length === 0) {
     warnings.push("No config file found. Using safe defaults.");
-    warnings.push(`  See ${path.join(agentDir, "conduct", "config.json")}`);
+    warnings.push(`  See ${userConfigPath(agentDir)}`);
     warnings.push("  Or <repo>/.pi/conduct/config.json");
     return { config, warnings: [...warnings, ...validateConfig(config)], configPaths };
   }

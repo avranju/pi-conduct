@@ -15,7 +15,7 @@ async function fixture(interrupt: boolean) {
   const cwd = tempDirectory(); const agentDir = tempDirectory(); const config = testConfig();
   const exec: Exec = async (command, args) => {
     const result = spawnSync(command, args, { cwd, encoding: "utf8" });
-    return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
+    return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false, truncated: false };
   };
   for (const args of [["init", "-q"], ["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"]]) await exec("git", args);
   fs.writeFileSync(path.join(cwd, ".gitignore"), ".pi/\n"); fs.writeFileSync(path.join(cwd, "work.txt"), "before");

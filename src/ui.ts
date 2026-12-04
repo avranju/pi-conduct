@@ -479,7 +479,9 @@ class PiOutputTranscript {
     }
   }
 
-  render(width: number): string[] {
+  // Pi 1.6.0 made Component.render() return readonly string[]; Container hands back its cached
+  // array, so callers must copy before mutating. This component only forwards, never mutates.
+  render(width: number): readonly string[] {
     return this.container?.render(width) ?? ["Waiting for sub-agent output…"];
   }
 
@@ -633,7 +635,7 @@ export class LiveOutputViewer extends VStack implements Focusable {
     getTitle: () => string,
     getModelDetails: () => StepModelDetails | undefined,
     getStatsLines: () => string[],
-    renderContent: (width: number) => string[],
+    renderContent: (width: number) => readonly string[],
     private readonly done: () => void,
     private readonly closeKeybindings: KeyId[],
     private readonly keybindings: Pick<KeybindingsManager, "matches" | "getKeys">,
@@ -674,8 +676,8 @@ export class LiveOutputViewer extends VStack implements Focusable {
     this.addChild(this.footer, { basis: 1, minSize: 1 });
   }
 
-  // Pi 1.0.4 lays out native stacks in the fullscreen tree, but overlays still call
-  // render(width). Use the same public ScrollView state for that compatibility path.
+  // Pi lays out native stacks in the fullscreen tree, but overlays still call render(width).
+  // Use the same public ScrollView state for that compatibility path.
   override render(width: number): string[] {
     const height = Math.max(1, Math.floor(this.tui.terminal.rows * 0.85));
     const header = this.header.render(width).slice(0, Math.max(0, height - 2));

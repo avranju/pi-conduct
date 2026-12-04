@@ -248,8 +248,15 @@ function formatCheckOutputs(checks: CheckResult[], checkArtifactDir?: string): s
       const parts = [
         `[${status}] ${c.command} (exit ${c.exitCode}, ${c.durationMs}ms)`,
       ];
+      if (c.outputTruncated) {
+        parts.push(
+          "NOTE: This command's output exceeded the capture limit. The log below is PARTIAL and the "
+          + "exit code may reflect the capture limit rather than the command alone. Re-run a narrower "
+          + "command if you need the rest of the output.",
+        );
+      }
       if (c.artifactPath) {
-        parts.push(`Full output: ${c.artifactPath}`);
+        parts.push(`${c.outputTruncated ? "Partial" : "Full"} output: ${c.artifactPath}`);
       }
       parts.push(`stdout:\n${truncate(c.stdout, 1500) || "(empty)"}`);
       parts.push(`stderr:\n${truncate(c.stderr, 1500) || "(empty)"}`);

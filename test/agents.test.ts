@@ -70,6 +70,36 @@ describe("structured agent handoffs", () => {
     assert.deepEqual(result.plan, plan);
   });
 
+  it("rejects arguments Pi would coerce, so the tool and JSON paths apply one rule", async () => {
+    const f = fixture();
+    // Pi 1.5+ coerces tool arguments before execute(): a bare string for an array property arrives
+    // as a one-item array. The strict schema must still reject what the model actually sent, exactly
+    // as the fenced-JSON fallback and the saved-artifact validators do.
+    const coerced = { ...plan, acceptanceCriteria: "the change works" } as unknown as typeof plan;
+    assert.equal(createHandoff("planner").validate(coerced).valid, false);
+    // Answer with prose afterwards: the agent loop keeps calling tools until the model stops.
+    const provider = await testRuntime(f.agentDir, (_ctx, request) =>
+      request === 1
+        ? [toolCall("submit_plan", coerced)]
+        : [{ type: "text", text: "I could not submit a plan." }]);
+    const result = await runPlanner("Plan", f.config, f.ctx, undefined, undefined, servicesFor(f.cwd, f.agentDir, f.config, provider.runtime));
+    assert.equal(result.valid, false);
+    assert.ok(!result.plan, "no plan may reach the workflow");
+    assert.match(result.transcript, /Pi normalized these arguments/);
+  });
+
+  it("lets the model correct a coerced handoff and accepts the exact submission", async () => {
+    const f = fixture();
+    const coerced = { ...plan, acceptanceCriteria: "the change works" } as unknown as typeof plan;
+    const provider = await testRuntime(f.agentDir, (_ctx, request) => [toolCall("submit_plan", request === 1 ? coerced : plan)]);
+    const result = await runPlanner("Plan", f.config, f.ctx, undefined, undefined, servicesFor(f.cwd, f.agentDir, f.config, provider.runtime));
+    assert.equal(provider.requests, 2);
+    assert.equal(result.valid, true);
+    assert.deepEqual(result.plan, plan);
+  });
+
+
+
   it("propagates cancellation to an in-flight provider and still records the attempt", async () => {
     const f = fixture(); const controller = new AbortController();
     let started!: () => void;

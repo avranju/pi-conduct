@@ -31,7 +31,7 @@ export const ROLE_TOOLS: Record<AgentRole, string[]> = {
 export function selectRoleSettings(host: HostSettings = {}): HostSettings {
   const keys = [
     "transport", "httpIdleTimeoutMs", "websocketConnectTimeoutMs", "httpProxy",
-    "compaction", "retry", "thinkingBudgets", "cacheWarming", "showCacheMissNotices",
+    "compaction", "retry", "thinkingBudgets", "cacheWarming", "notices",
     "shellPath", "shellCommandPrefix", "images", "terminal", "markdown", "warnings",
   ] as const;
   const settings: HostSettings = { compaction: { enabled: true }, retry: { enabled: true, maxRetries: 2 } };

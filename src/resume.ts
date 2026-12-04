@@ -21,9 +21,7 @@ import {
 } from "./artifacts.js";
 import { fingerprintWorkspace, getGitHead, getGitRoot, type Exec } from "./git.js";
 import {
-  validateCoderCompliance,
-  validateImplementationPlan,
-  validateReviewResult,
+  validateRoleOutput,
 } from "./validation.js";
 
 export interface ResumeWorkflowData {
@@ -124,7 +122,9 @@ export async function loadResumeRun(
   let plan: ImplementationPlan | undefined;
   if (fs.existsSync(dir.planJsonPath)) {
     const candidate = readJson<ImplementationPlan>(dir.planJsonPath);
-    const validation = validateImplementationPlan(candidate);
+    // The strict role validator, not just the semantic one: a saved artifact must satisfy the same
+    // schema the planner's live handoff tool enforces.
+    const validation = validateRoleOutput("planner", candidate);
     if (!validation.valid) throw new Error(`Saved plan is invalid: ${validation.errors.join(", ")}`);
     plan = candidate;
   }
@@ -137,7 +137,7 @@ export async function loadResumeRun(
     const reviewPath = findLatestIterationFile(dir, iteration, "review.json");
     if (reviewPath) {
       const review = readJson<ReviewResult>(reviewPath);
-      const validation = validateReviewResult(review);
+      const validation = validateRoleOutput("reviewer", review);
       if (!validation.valid) throw new Error(`Saved review is invalid: ${validation.errors.join(", ")}`);
       reviewHistory.push(review);
     }
@@ -156,7 +156,7 @@ export async function loadResumeRun(
     const compliancePath = findLatestIterationFile(dir, handoffIteration, "coder-compliance.json");
     if (compliancePath) {
       const compliance = readJson<CoderCompliance>(compliancePath);
-      const validation = validateCoderCompliance(compliance);
+      const validation = validateRoleOutput("coder", compliance);
       if (!validation.valid) {
         throw new Error(`Saved coder compliance is invalid: ${validation.errors.join(", ")}`);
       }
@@ -215,7 +215,8 @@ function isCheckGroups(value: unknown): value is CheckGroup[] {
           typeof check.exitCode === "number" &&
           typeof check.stdout === "string" &&
           typeof check.stderr === "string" &&
-          typeof check.durationMs === "number";
+          typeof check.durationMs === "number" &&
+          (check.outputTruncated === undefined || typeof check.outputTruncated === "boolean");
       });
   });
 }
@@ -235,7 +236,14 @@ export async function markRunInterrupted(
   state.status = "interrupted";
   state.error = reason;
   state.interruptionKind = kind;
-  state.workspaceFingerprint = await fingerprintWorkspace(exec, [dir.root]);
+  // Keep the last good checkpoint when the workspace cannot be fingerprinted now (a large diff can
+  // exceed the capture limit). Dropping the interruption record would be worse, and a stale
+  // fingerprint only ever makes resume stricter: it must still match to resume.
+  try {
+    state.workspaceFingerprint = await fingerprintWorkspace(exec, [dir.root]);
+  } catch {
+    // Leave state.workspaceFingerprint as the last successful checkpoint.
+  }
   state.updatedAt = new Date().toISOString();
   saveState(dir, state);
 }

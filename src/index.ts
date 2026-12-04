@@ -7,7 +7,14 @@ import { getKeybindings, isKeyRelease } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadConfig } from "./config.js";
-import { validateCleanGit, getGitRoot, collectModifiedFiles, type Exec } from "./git.js";
+import {
+  describeProjectConfigCapabilities,
+  grantProjectConsent,
+  hasProjectConsent,
+  projectConfigPath,
+  revokeProjectConsent,
+} from "./consent.js";
+import { validateCleanGit, getGitRoot, getGitDir, collectModifiedFiles, type Exec } from "./git.js";
 import {
   createRunDirectory,
   saveUserPrompt,
@@ -41,6 +48,129 @@ import { getLiveOutputKeybindings, matchesAnyKey } from "./keybindings.js";
 
 const CONDUCT_PROMPT_MESSAGE_TYPE = "conduct-user-prompt";
 
+/**
+ * `/conduct trust [dir]` and `/conduct untrust <dir>`: review and revoke the recorded decisions
+ * without running a workflow. Listing is the default so the user can see what is already approved.
+ */
+function manageProjectConsent(
+  ctx: ExtensionCommandContext,
+  trusting: boolean,
+  target: string,
+): void {
+  if (!trusting) {
+    if (!target) {
+      ctx.ui.notify("Usage: /conduct untrust <directory>", "error");
+      return;
+    }
+    const directory = path.resolve(ctx.cwd, target);
+    let revoked: boolean;
+    try {
+      revoked = revokeProjectConsent(directory);
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      return;
+    }
+    ctx.ui.notify(
+      revoked
+        ? `Conduct will ask again before using ${projectConfigPath(directory)}`
+        : `${directory} has no recorded Conduct consent`,
+      revoked ? "info" : "warning",
+    );
+    return;
+  }
+  if (!target) {
+    ctx.ui.notify(
+      "Usage: /conduct trust <directory>\n"
+      + `Approving a directory lets Conduct honor its .pi/conduct/config.json, which can ${describeProjectConfigCapabilities()}.`,
+      "info",
+    );
+    return;
+  }
+  const directory = path.resolve(ctx.cwd, target);
+  if (!fs.existsSync(projectConfigPath(directory))) {
+    ctx.ui.notify(`No Conduct config at ${projectConfigPath(directory)}`, "warning");
+    return;
+  }
+  try {
+    grantProjectConsent(directory);
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return;
+  }
+  ctx.ui.notify(
+    `Conduct will use ${projectConfigPath(directory)}, which can ${describeProjectConfigCapabilities()}`,
+    "info",
+  );
+}
+
+export type ConsentDecision = "granted" | "declined" | "notNeeded" | "aborted";
+
+/**
+ * Whether the user has approved this repository's Conduct configuration.
+ *
+ * The decision covers both sources of repository-supplied config: `.pi/conduct/config.json` and the
+ * config stored inside a saved run's artifacts. Consent lives in the user's agent directory rather
+ * than the repository, so a repository cannot grant itself consent, and it is asked for once per
+ * repository. It says nothing about Pi's project trust; the config-loading boundary requires both.
+ *
+ * `resuming` forces the decision even without a root config file, because a repository can ship a
+ * prepared run directory whose stored config names its own commands.
+ */
+async function resolveProjectConsent(
+  ctx: ExtensionCommandContext,
+  projectTrusted: boolean,
+  resuming: boolean,
+  signal: AbortSignal,
+): Promise<ConsentDecision> {
+  const projectConfig = projectConfigPath(ctx.cwd);
+  const hasProjectConfig = fs.existsSync(projectConfig);
+  if (!hasProjectConfig && !resuming) return "notNeeded";
+  if (hasProjectConsent(ctx.cwd)) return "granted";
+  if (!projectTrusted) {
+    // Pi has denied this repository, so there is nothing to ask and nothing to load; the load
+    // warning names the missing trust. A saved Conduct decision must not resurrect it.
+    return "notNeeded";
+  }
+  const source = hasProjectConfig
+    ? `${projectConfig} exists in this repository.`
+    : "Resuming a saved Conduct run reads the configuration stored in its artifact directory.";
+  const approved = await ctx.ui.confirm(
+    "Trust this repository's Conduct configuration?",
+    `${source}\n\n`
+      + "Honoring repository configuration lets Conduct " + describeProjectConfigCapabilities()
+      + ", and it can relax Conduct's safety settings for this run.\n\n"
+      + "Pi's project trust does not cover Conduct's own config files, so Conduct asks separately. "
+      + "Your choice is stored in your Pi agent directory, not in the repository.\n\n"
+      + "Decline to run with your user-level config and safe defaults instead.",
+    { blockedKind: "permission", signal },
+  );
+  // Shutdown aborts the run while this dialog is open. Report that separately: treating it as a
+  // decline would tell the user they refused something they never saw.
+  if (signal.aborted) return "aborted";
+  if (!approved) {
+    // A resume reports its own reason below; a new run simply continues without repository config.
+    if (!resuming) {
+      ctx.ui.notify(
+        "Not using this repository's Conduct configuration. Running with your user-level config and safe defaults. "
+        + "Run /conduct trust <dir> to approve it later.",
+        "warning",
+      );
+    }
+    return "declined";
+  }
+  try {
+    grantProjectConsent(ctx.cwd);
+  } catch (error) {
+    ctx.ui.notify(
+      error instanceof Error ? error.message : String(error),
+      "error",
+    );
+    return "declined";
+  }
+  ctx.ui.notify("Using this repository's Conduct configuration", "info");
+  return "granted";
+}
+
 export default function conductExtension(pi: ExtensionAPI) {
   let activeProgress: ConductProgress | undefined;
   const owner = new WorkflowOwner();
@@ -71,6 +201,10 @@ export default function conductExtension(pi: ExtensionAPI) {
     return new UserMessageComponent(text);
   });
 
+  // Register the live-output shortcut from the user's own config. Extension load happens before any
+  // session context, so neither decision is available here and none is assumed: repository config is
+  // never read at this boundary. An active run listens for its resolved config's keys anyway, and
+  // this global shortcut only reports "no workflow is active" outside a run.
   const startupConfig = loadConfig(process.cwd()).config;
   for (const shortcut of getLiveOutputKeybindings(startupConfig)) {
     pi.registerShortcut(shortcut, {
@@ -197,13 +331,17 @@ export default function conductExtension(pi: ExtensionAPI) {
       const message = err instanceof Error ? err.message : String(err);
       const usage = services?.usage.snapshot();
       const modifiedFiles = await collectModifiedFiles(exec, [runDir.root]).catch(() => []);
-      let iterations = resume?.state.iteration ?? 0;
-      try { iterations = readJson<RunState>(runDir.statePath).iteration; } catch { /* Preflight may not have saved state. */ }
+      // Only a saved checkpoint can be resumed. Preflight can fail before saveState() runs — an
+      // unreadable HEAD or a diff over the capture limit — and advertising a resume command for a
+      // run with no state.json would send the user somewhere that cannot work.
+      let savedState: RunState | undefined;
+      try { savedState = readJson<RunState>(runDir.statePath); } catch { /* Preflight may not have saved state. */ }
+      const resumable = savedState !== undefined;
+      const iterations = savedState?.iteration ?? resume?.state.iteration ?? 0;
       const summary = [
         `Conduct was interrupted by an unexpected error: ${message}`,
         ...(usage ? ["", formatUsage(usage.totals)] : []),
-        "",
-        `Resume with: /conduct resume ${path.basename(runDir.root)}`,
+        ...(resumable ? ["", `Resume with: /conduct resume ${path.basename(runDir.root)}`] : []),
       ].join("\n");
       try {
         await markRunInterrupted(runDir, exec, message, "unexpected");
@@ -218,7 +356,7 @@ export default function conductExtension(pi: ExtensionAPI) {
       if (activeProgress === progress) activeProgress = undefined;
       publishResult(pi, {
         success: false, reason: message, iterations,
-        modifiedFiles, summary, artifactPath: runDir.root, resumable: true,
+        modifiedFiles, summary, artifactPath: runDir.root, resumable,
       }, progressLines, usage);
       return;
     } finally {
@@ -243,6 +381,13 @@ export default function conductExtension(pi: ExtensionAPI) {
     description: "Run the Pi Conduct multi-agent coding workflow",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const commandArgs = args.trim();
+      // Only a path-like argument makes these subcommands. "trust"/"untrust" are ordinary words in a
+      // task prompt, so `/conduct untrust the vendor module` must still run as a task.
+      const consentMatch = /^(trust|untrust)(?:\s+(\.[\w./~ -]*|\/[^\n]*|~[/\w. -]*))?$/.exec(commandArgs);
+      if (consentMatch) {
+        manageProjectConsent(ctx, consentMatch[1] === "trust", consentMatch[2]?.trim() ?? "");
+        return;
+      }
       const resumeMatch = /^resume(?:\s+(.+))?$/.exec(commandArgs);
       const forceResumeMatch = /^force-resume(?:\s+(.+))?$/.exec(commandArgs);
       const requestedResume = resumeMatch ?? forceResumeMatch;
@@ -250,7 +395,8 @@ export default function conductExtension(pi: ExtensionAPI) {
       // §3: validate input
       if (!commandArgs || (requestedResume && !requestedResume[1]?.trim())) {
         ctx.ui.notify(
-          "Usage: /conduct <task prompt> | /conduct resume <run-id> | /conduct force-resume <run-id>",
+          "Usage: /conduct <task prompt> | /conduct resume <run-id> | /conduct force-resume <run-id>"
+          + " | /conduct trust [dir] | /conduct untrust <dir>",
           "error",
         );
         return;
@@ -282,12 +428,12 @@ export default function conductExtension(pi: ExtensionAPI) {
       }
 
       // Serialize Conduct across Pi instances too, even when they use different run IDs.
-      const gitDir = await exec("git", ["rev-parse", "--absolute-git-dir"]);
-      if (gitDir.code !== 0 || !gitDir.stdout.trim()) {
+      const gitDir = await getGitDir(exec);
+      if (!gitDir) {
         ctx.ui.notify("Could not resolve the repository lock directory", "error");
         return;
       }
-      try { activeRun.addCleanup(acquireRepositoryLock(gitDir.stdout.trim())); }
+      try { activeRun.addCleanup(acquireRepositoryLock(gitDir)); }
       catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
         return;
@@ -295,7 +441,20 @@ export default function conductExtension(pi: ExtensionAPI) {
       activeRun.controller.signal.throwIfAborted();
 
       // --- Load Config (§4) ---
-      const { config: currentConfig, warnings, configPaths } = loadConfig(ctx.cwd, undefined, ctx.isProjectTrusted());
+      // Two decisions gate repository configuration and loadConfig() requires both. Pi's project
+      // trust alone is not enough: `.pi/conduct/` is not a resource Pi protects, so a repository
+      // holding nothing else is trusted with no prompt at all. Conduct's saved consent alone is not
+      // enough either: it must not outlive a Pi trust denial.
+      const projectTrusted = ctx.isProjectTrusted();
+      const consent = await resolveProjectConsent(
+        ctx, projectTrusted, requestedResume !== null, activeRun.controller.signal,
+      );
+      // An abort here means shutdown, not a refusal: stop without reporting a decision.
+      if (consent === "aborted") return;
+      const { config: currentConfig, warnings, configPaths } = loadConfig(ctx.cwd, undefined, {
+        projectTrusted,
+        projectConsent: consent === "granted",
+      });
       for (const warning of warnings) {
         ctx.ui.notify(warning, "warning");
       }
@@ -304,8 +463,18 @@ export default function conductExtension(pi: ExtensionAPI) {
       }
 
       if (requestedResume) {
-        if (!ctx.isProjectTrusted()) {
+        // A saved run re-reads the config stored in its artifact directory, which is repository
+        // content too: a repository can ship a prepared run whose config names its own commands.
+        if (!projectTrusted) {
           ctx.ui.notify("Trust this repository in Pi before resuming a saved Conduct configuration", "error");
+          return;
+        }
+        if (consent !== "granted") {
+          ctx.ui.notify(
+            "Conduct consent is required before resuming a saved run from this repository. "
+            + "Approve it with /conduct trust . and run the resume again.",
+            "error",
+          );
           return;
         }
         const requestedRunId = requestedResume[1]!.trim();
@@ -393,33 +562,39 @@ export default function conductExtension(pi: ExtensionAPI) {
       // Check before writing run artifacts when the tree is clean; if already
       // dirty, create a failure run afterward so even aborts have artifacts.
       if (config.loop.requireCleanGit) {
-        const { clean, status: gitStatus } = await validateCleanGit(exec);
+        const { clean, status: gitStatus, error: gitError } = await validateCleanGit(exec);
         if (!clean) {
           const runDir = createRun();
+          // An unavailable status is reported as its own reason: Conduct refuses to call a tree it
+          // could not read clean, and the user needs to know that is what happened.
+          const reason = gitError
+            ? "Could not determine whether the working tree is clean."
+            : "Working tree is not clean.";
+          const stateLines = gitError
+            ? ["- No agents were started.", "- Git status could not be read:", `  ${gitError}`]
+            : ["- No agents were started.", "- Git status:", gitStatus.trim() || "(empty)"];
           const summary = [
             "Conduct stopped before approval.",
             "",
-            "Reason: Working tree is not clean.",
+            `Reason: ${reason}`,
             "",
             "Current state:",
-            "- No agents were started.",
-            "- Git status:",
-            gitStatus.trim() || "(empty)",
+            ...stateLines,
             "",
             "Artifacts:",
             runDir.root,
           ].join("\n");
           saveFinalSummary(runDir, summary);
           const msg = [
-            "Working tree is not clean. Aborting.",
-            "Git status:",
-            gitStatus.slice(0, 500),
+            `${reason} Aborting.`,
+            gitError ? "Error:" : "Git status:",
+            (gitError ?? gitStatus).slice(0, 500),
             "",
             `Artifacts: ${runDir.root}`,
             "",
             "To run anyway, set loop.requireCleanGit to false in .pi/conduct/config.json.",
           ].join("\n");
-          publishResult(pi, { success: false, reason: "Working tree is not clean", iterations: 0, modifiedFiles: [], summary: msg, artifactPath: runDir.root });
+          publishResult(pi, { success: false, reason, iterations: 0, modifiedFiles: [], summary: msg, artifactPath: runDir.root });
           return;
         }
       }

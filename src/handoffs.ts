@@ -1,5 +1,4 @@
 import { Type } from "typebox";
-import { Value } from "typebox/value";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import {
@@ -12,9 +11,7 @@ import {
   type ReviewResult,
 } from "./schemas.js";
 import {
-  validateImplementationPlan,
-  validateCoderCompliance,
-  validateReviewResult,
+  validateRoleOutput,
   type ValidationResult,
 } from "./validation.js";
 
@@ -35,25 +32,14 @@ const SCHEMAS = {
   coder: CODER_COMPLIANCE_JSON_SCHEMA,
   reviewer: REVIEW_RESULT_JSON_SCHEMA,
 };
-const VALIDATORS: Record<AgentRole, (value: unknown) => ValidationResult> = {
-  planner: validateImplementationPlan,
-  coder: validateCoderCompliance,
-  reviewer: validateReviewResult,
-};
-
 /** One handoff channel per role session. It is intentionally unreachable from codemode. */
 export function createHandoff<R extends AgentRole>(role: R) {
   const { $schema: _draft, ...jsonSchema } = SCHEMAS[role];
   const schema = Type.Unsafe<RoleOutputs[R]>(jsonSchema);
   let value: RoleOutputs[R] | undefined;
-  const validate = (candidate: unknown): ValidationResult => {
-    const result = VALIDATORS[role](candidate);
-    if (!Value.Check(schema, candidate)) {
-      result.errors.push("Submission does not match the strict JSON schema (including optional fields and unknown properties)");
-      result.valid = false;
-    }
-    return result;
-  };
+  // The same strict validator the resume path uses, so a saved artifact is held to exactly the
+  // contract this tool enforces on a live submission.
+  const validate = (candidate: unknown): ValidationResult => validateRoleOutput(role, candidate);
   const tool: ToolDefinition<typeof schema, { accepted: boolean; errors?: string[] }> = {
     name: HANDOFF_NAMES[role],
     label: `Submit ${role} result`,
@@ -64,23 +50,43 @@ export function createHandoff<R extends AgentRole>(role: R) {
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async execute(_id, candidate, signal, _onUpdate, ctx) {
       signal?.throwIfAborted();
-      const lastAssistant = ctx?.sessionManager.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
-      if (lastAssistant?.type === "message" && lastAssistant.message.role === "assistant") {
-        const calls = lastAssistant.message.content.filter((part) => part.type === "toolCall");
-        if (calls.length !== 1 || calls[0]?.name !== HANDOFF_NAMES[role]) {
-          throw new Error("A handoff must be called alone, after all other tools have finished");
-        }
+      const lastAssistant = ctx?.sessionManager.getBranch()
+        .findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
+      const assistant = lastAssistant?.type === "message" && lastAssistant.message.role === "assistant"
+        ? lastAssistant.message
+        : undefined;
+      const calls = assistant?.content.filter((part) => part.type === "toolCall") ?? [];
+      if (assistant && (calls.length !== 1 || calls[0]?.name !== HANDOFF_NAMES[role])) {
+        throw new Error("A handoff must be called alone, after all other tools have finished");
       }
-      const validation = validate(candidate);
+      // Pi coerces tool arguments against the schema before `execute()` runs, so `candidate` is
+      // already normalized: a bare string for an array property arrives as a one-item array. The
+      // strict JSON schema is the handoff contract on every other path (the fenced-JSON fallback
+      // and the validators that re-check saved artifacts), so validate the arguments as the model
+      // sent them and keep the transcript's copy as the accepted value. Fall back to `candidate`
+      // when no transcript call carries this id, which is how direct SDK invocation looks.
+      const submitted = calls.find((part) => part.id === _id && part.name === HANDOFF_NAMES[role]);
+      const raw: unknown = submitted?.type === "toolCall" ? submitted.arguments : undefined;
+      const validation = validate(raw ?? candidate);
       if (!validation.valid) {
+        const errors = [...validation.errors];
+        // Name the normalization only when the coerced value would have passed: that distinguishes
+        // "Pi rewrote your types" from "these values are wrong", so the model corrects the right thing.
+        if (raw !== undefined && validate(candidate).valid) {
+          errors.push(
+            "Pi normalized these arguments towards the schema before validating them, so Conduct rejected what the model sent. "
+            + "Send exact JSON types: arrays as arrays, numbers as numbers, and no null for an omitted optional field.",
+          );
+        }
         return {
-          content: [{ type: "text", text: validation.errors.join("\n") }],
-          details: { accepted: false, errors: validation.errors },
+          content: [{ type: "text", text: errors.join("\n") }],
+          details: { accepted: false, errors },
           isError: true,
         };
       }
-      // Accept a detached value so later argument/result mutations cannot alter the handoff.
-      value = structuredClone(candidate);
+      // Accept a detached value so later argument/result mutations cannot alter the handoff. A value
+      // that just passed `validate` is the role output.
+      value = structuredClone((raw ?? candidate) as RoleOutputs[R]);
       return {
         content: [{ type: "text", text: "Handoff accepted." }],
         details: { accepted: true },

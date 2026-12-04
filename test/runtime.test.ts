@@ -54,18 +54,23 @@ describe("role runtime isolation", () => {
   }
 
   it("selectively copies host settings without resource paths or tool defaults", () => {
-    const host = { transport: "sse" as const, shellPath: "/bin/bash", compaction: { enabled: false }, retry: { maxRetries: 7 }, extensions: ["unsafe"], defaultTools: ["write"], sessionDirectory: "unsafe", packages: ["unsafe"], skills: ["unsafe"] };
+    const host = { transport: "sse" as const, shellPath: "/bin/bash", compaction: { enabled: false }, retry: { maxRetries: 7 }, notices: { cacheMisses: true, reasoningDrops: false }, extensions: ["unsafe"], defaultTools: ["write"], sessionDirectory: "unsafe", packages: ["unsafe"], skills: ["unsafe"] };
     const selected = selectRoleSettings(host);
     assert.equal(selected.transport, "sse");
     assert.equal(selected.shellPath, "/bin/bash");
     assert.equal(selected.compaction?.enabled, false);
     assert.equal(selected.retry?.maxRetries, 7);
+    // Pi 1.6.1 replaced showCacheMissNotices with one setting per transcript notice.
+    assert.deepEqual(selected.notices, { cacheMisses: true, reasoningDrops: false });
+    assert.equal("showCacheMissNotices" in selected, false);
     assert.equal(selected.defaultTools, undefined);
     assert.equal(selected.extensions, undefined);
     assert.equal(selected.packages, undefined);
     assert.equal("sessionDirectory" in selected, false);
     selected.retry!.maxRetries = 1;
     assert.equal(host.retry.maxRetries, 7);
+    selected.notices!.cacheMisses = false;
+    assert.equal(host.notices.cacheMisses, true);
   });
 
   it("inherits provider registrations and runtime key overrides without host extensions", async () => {
@@ -125,19 +130,35 @@ describe("optional capabilities", () => {
     assert.match(warnings.join("\n"), /allowlist/);
   });
 
-  it("ignores project capabilities and executable checks before Pi trusts the repository", () => {
+  it("ignores project capabilities and executable checks without trust or Conduct consent", () => {
     const cwd = temp(); const agentDir = temp();
     fs.mkdirSync(path.join(cwd, ".pi", "conduct"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".pi", "conduct", "config.json"), JSON.stringify({
       capabilities: { codemode: { enabled: true } }, commands: { test: ["must-not-run"] },
     }));
-    const untrusted = loadConfig(cwd, agentDir, false);
+    // The default is off, so a caller that passes nothing cannot pick up repository commands.
+    const defaulted = loadConfig(cwd, agentDir);
+    assert.deepEqual(defaulted.config.commands.test, []);
+    assert.deepEqual(defaulted.configPaths, []);
+
+    // Pi's project trust alone is not enough: .pi/conduct/ is not a resource Pi protects, so a
+    // repository can be trusted while holding nothing but this config.
+    const trusted = loadConfig(cwd, agentDir, { projectTrusted: true, projectConsent: false });
+    assert.equal(trusted.config.capabilities.codemode.enabled, false);
+    assert.deepEqual(trusted.config.commands.test, []);
+    assert.match(trusted.warnings.join("\n"), /explicit Conduct consent/);
+
+    // Saved Conduct consent alone is not enough either: it must not outlive a Pi trust denial.
+    const untrusted = loadConfig(cwd, agentDir, { projectTrusted: false, projectConsent: true });
     assert.equal(untrusted.config.capabilities.codemode.enabled, false);
     assert.deepEqual(untrusted.config.commands.test, []);
-    assert.match(untrusted.warnings.join("\n"), /trusted/);
-    const trusted = loadConfig(cwd, agentDir, true);
-    assert.equal(trusted.config.capabilities.codemode.enabled, true);
-    assert.deepEqual(trusted.config.commands.test, ["must-not-run"]);
+    assert.match(untrusted.warnings.join("\n"), /not trusted by Pi/);
+
+    // Both decisions together unlock the executable parts.
+    const granted = loadConfig(cwd, agentDir, { projectTrusted: true, projectConsent: true });
+    assert.equal(granted.config.capabilities.codemode.enabled, true);
+    assert.deepEqual(granted.config.commands.test, ["must-not-run"]);
+    assert.deepEqual(granted.configPaths, [path.join(cwd, ".pi", "conduct", "config.json")]);
   });
 
   it("merges old saved configurations with safe, disabled capability defaults", () => {

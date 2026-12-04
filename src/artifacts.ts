@@ -280,6 +280,13 @@ export function saveCheckResults(
         `Command: ${result.command}`,
         `Exit Code: ${result.exitCode}`,
         `Duration: ${result.durationMs}ms`,
+        ...(result.outputTruncated
+          ? [
+              ``,
+              `WARNING: This command's output exceeded the capture limit. The log below is`,
+              `PARTIAL, and the exit code may reflect the cap rather than the command alone.`,
+            ]
+          : []),
         ``,
         `--- stdout ---`,
         result.stdout || "(empty)",

@@ -28,7 +28,9 @@ function execFor(repo: string): Exec {
       code: result.status ?? 1,
       stdout: result.stdout ?? "",
       stderr: result.stderr ?? "",
-    } as Awaited<ReturnType<Exec>>;
+      killed: false,
+      truncated: false,
+    };
   };
 }
 
@@ -113,6 +115,24 @@ describe("loadResumeRun abandoned workflows", () => {
     assert.equal(
       loaded.resume.state.workspaceFingerprint,
       await fingerprintWorkspace(fixture.exec, [fixture.runDir]),
+    );
+  });
+
+  it("applies the live handoff schema to a saved plan", async () => {
+    const fixture = await createAbandonedRun();
+    // A numeric fieldsOrSignature on a planned type: the semantic validator accepts it, the strict
+    // JSON Schema rejects it. Restoring it must not be a weaker contract than submitting it live.
+    fs.writeFileSync(path.join(fixture.runDir, "plan.json"), JSON.stringify({
+      ...plan,
+      typesToCreate: [{
+        name: "RunState", kind: "interface", location: "src/resume.ts", purpose: "State.",
+        fieldsOrSignature: 42,
+      }],
+    }));
+
+    await assert.rejects(
+      loadResumeRun(fixture.artifactRoot, fixture.runId, fixture.repo, fixture.exec),
+      /strict JSON schema|plan/i,
     );
   });
 

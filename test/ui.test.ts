@@ -10,6 +10,7 @@ function terminal(): Terminal & { columns: number; rows: number } {
     columns: 60, rows: 24, kittyProtocolActive: false,
     start() {}, stop() {}, async drainInput() {}, write() {}, moveBy() {}, hideCursor() {},
     showCursor() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {},
+    setProgramStatus() {},
   };
 }
 function fixture(overlay = false) {

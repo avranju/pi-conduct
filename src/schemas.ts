@@ -302,8 +302,13 @@ export interface CheckResult {
   stdout: string;
   stderr: string;
   durationMs: number;
-  /** Path to the full persisted artifact for this result, when available. */
+  /** Path to the persisted artifact for this result, when available. */
   artifactPath?: string;
+  /**
+   * True when Pi capped the captured output, so stdout/stderr and `artifactPath` hold only part
+   * of the command's output and `exitCode` reflects the cap rather than the command alone.
+   */
+  outputTruncated?: boolean;
 }
 
 export interface CheckGroup {

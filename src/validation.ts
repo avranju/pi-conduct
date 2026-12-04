@@ -5,12 +5,20 @@
 // the strict schemas before the supervisor proceeds.
 // ============================================================================
 
+import { Type } from "typebox";
+import { Value } from "typebox/value";
 import type {
+  AgentRole,
   ImplementationPlan,
   CoderCompliance,
   ReviewResult,
   ReviewFinding,
   ReviewStatus,
+} from "./schemas.js";
+import {
+  CODER_COMPLIANCE_JSON_SCHEMA,
+  IMPLEMENTATION_PLAN_JSON_SCHEMA,
+  REVIEW_RESULT_JSON_SCHEMA,
 } from "./schemas.js";
 
 export interface ValidationResult {
@@ -212,4 +220,49 @@ export function validateReviewResult(review: unknown): ValidationResult {
   }
 
   return { valid: errors.length === 0, errors };
+}
+
+// ============================================================================
+// Strict role-output validation (§2.7, §2.12)
+//
+// A live handoff and a saved artifact must be held to one contract. The semantic
+// validators above check meaning; the JSON Schema also fixes the declared types,
+// rejects unknown properties, and forbids nulls the schema does not allow. Validating
+// only semantically on the resume path would let a saved plan with, say, a numeric
+// `fieldsOrSignature` resume successfully even though the planner could never have
+// submitted it.
+// ============================================================================
+
+/** Each role's handoff schema, with the draft marker removed as TypeBox requires. */
+const STRICT_SCHEMAS: Record<AgentRole, ReturnType<typeof Type.Unsafe>> = {
+  planner: Type.Unsafe(stripped(IMPLEMENTATION_PLAN_JSON_SCHEMA)),
+  coder: Type.Unsafe(stripped(CODER_COMPLIANCE_JSON_SCHEMA)),
+  reviewer: Type.Unsafe(stripped(REVIEW_RESULT_JSON_SCHEMA)),
+};
+
+function stripped(schema: { $schema?: string } & Record<string, unknown>): Record<string, unknown> {
+  const { $schema: _draft, ...rest } = schema;
+  return rest;
+}
+
+const SEMANTIC_VALIDATORS: Record<AgentRole, (value: unknown) => ValidationResult> = {
+  planner: validateImplementationPlan,
+  coder: validateCoderCompliance,
+  reviewer: validateReviewResult,
+};
+
+/**
+ * Validate a role output against both its semantic rules and its strict JSON Schema.
+ *
+ * Use this on every path that accepts a role output — the live handoff tool, the
+ * fenced-JSON fallback, and the validators that re-check saved artifacts on resume — so
+ * the rules cannot drift apart.
+ */
+export function validateRoleOutput(role: AgentRole, value: unknown): ValidationResult {
+  const result = SEMANTIC_VALIDATORS[role](value);
+  if (!Value.Check(STRICT_SCHEMAS[role], value)) {
+    result.errors.push("Submission does not match the strict JSON schema (including optional fields and unknown properties)");
+    result.valid = false;
+  }
+  return result;
 }

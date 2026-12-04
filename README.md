@@ -23,7 +23,7 @@ User prompt
 
 ## Installation
 
-Requires **Pi 1.0.4 or newer** and **Node.js 22.19.0 or newer**. Pi libraries and
+Requires **Pi 1.8.0 or newer** and **Node.js 22.19.0 or newer**. Pi libraries and
 TypeBox are host-provided peer dependencies, not bundled runtime copies.
 
 Install as a Pi package (local path, npm, or git):
@@ -134,13 +134,118 @@ Configuration is loaded from these locations, with the repository configuration
 overriding matching global settings:
 
 - `~/.pi/agent/conduct/config.json`
-- `<repo>/.pi/conduct/config.json` (only after Pi trusts the repository)
+- `<repo>/.pi/conduct/config.json` (only with Conduct consent for that repository)
 
-Untrusted repositories use global configuration and safe defaults. Resuming a
-saved resolved configuration requires a trusted repository, because the saved
-config can include executable checks and MCP server commands.
+The user-level file is always read; it is written by you, not by the repository
+under review.
+
+### Repository configuration consent
+
+Pi's project trust does **not** cover Conduct's own configuration. `.pi/conduct/`
+is not among the resources Pi protects, and Pi documents that a bare `.pi`
+directory requires no trust — so a repository containing nothing but
+`.pi/conduct/config.json` is reported as trusted, with no prompt and no saved
+decision. Because that file can name check commands to run, MCP servers to start,
+and codemode to enable, `ctx.isProjectTrusted()` is necessary but not sufficient.
+
+Neither decision is sufficient on its own, so the config-loading boundary requires
+**both**:
+
+| Pi trust | Conduct consent | Repository config |
+|---|---|---|
+| denied | any | ignored |
+| granted | not recorded | ignored (asks once) |
+| granted | approved | honored |
+
+Conduct's saved consent must not outlive a Pi trust denial. Trust can be withdrawn
+later with `--no-approve`, `defaultProjectTrust: "never"`, or a trust edit, and an
+earlier approval — or an approval granted for a different checkout — must not
+resurrect the repository's check commands. When Pi denies trust there is nothing to
+ask and nothing to load, and the warning names the missing trust.
+
+Conduct keeps its own decision, asked for once per repository:
+
+```
+/trust this repository's Conduct configuration?   # on first /conduct in the repo
+```
+
+- **Approve** records the decision and the repository config is honored.
+- **Decline** runs with your user-level config and safe defaults.
+
+The decision is stored in `~/.pi/agent/conduct/trust.json`, keyed by canonical
+directory, never in the repository — a repository cannot grant itself consent by
+writing a marker file. Manage it directly with:
+
+```bash
+/conduct trust [dir]     # show usage, or approve a directory
+/conduct untrust <dir>   # ask again next time
+```
+
+Only a path-like argument (`.`, `./repo`, `/abs/path`, `~/dir`) is read as one of
+these subcommands, so `/conduct untrust the vendor module` still runs as a task.
+
+Resuming a saved run needs consent even when the repository has no
+`.pi/conduct/config.json`: the run re-reads the configuration stored inside its
+artifact directory, so a repository can ship a prepared run whose saved config
+names its own commands. An untrusted or unconsented repository falls back to
+global configuration and safe defaults, and says so in a warning.
+
+The prompt is abortable. Shutting pi down while the dialog is open aborts the run
+signal, which closes the dialog and ends the command instead of leaving shutdown
+waiting on a decision nobody is going to make; an abort is never recorded as a
+decline.
+
+### Git paths that are not plain text
+
+Git quotes filenames containing non-ASCII bytes, quotes, or control characters
+unless told otherwise (`core.quotePath` is on by default), so `café.txt` arrives
+as `"caf\303\251.txt"`. Conduct reads every filename list with `-z`, which is
+NUL-delimited and unquoted, and uses the bytes verbatim. Splitting on newlines
+instead would have left quoted text in the resume fingerprint — an edited untracked
+file would not change the fingerprint, and its patch would fail to resolve.
+
+### One path base for the workspace snapshot
+
+Every Git snapshot command runs from the **repository root**, even when a run starts
+in a subdirectory. The three sources of workspace state disagree about the base they
+report:
+
+| Command | Path base |
+|---|---|
+| `git diff`, `git status --porcelain` | repository root |
+| `git ls-files --others` | the command's working directory |
+| `git diff -- .` | limited to the current directory |
+
+Conduct resolves every listed path against the root, so a run started in `repo/pkg`
+used to fingerprint `repo/café.txt` for a file that is really
+`repo/pkg/café.txt` — a missing path, which left the resume fingerprint unchanged
+after the edit — and, once an exclusion was configured, dropped changes made
+outside `pkg` from the diff entirely. Pinning the working directory gives the
+listings, the artifact exclusions, and the file reads one base.
+
+`git status --porcelain` is always root-relative, so the clean-tree check was
+unaffected.
+
+Path-valued Git output is read with only its line terminator stripped, never
+`trim()`: a directory name may legally end in a space, and trimming it produced a
+working directory that does not exist, so every snapshot command failed to spawn.
+
+### Truncated command output
+
+Pi caps `pi.exec()` output. When a command exceeds the cap, Pi returns
+`truncated: true` with incomplete `stdout`/`stderr` and a nonzero exit code. Git
+output feeds review artifacts and the resume workspace fingerprint, so Conduct
+fails closed rather than treating a partial diff as complete: an incomplete status
+is reported as *not clean*, and a truncated diff or `HEAD` aborts the step instead
+of being hashed into a checkpoint. Check-command artifacts that hit the cap are
+labeled partial in the artifact file, the run summary, and the model-facing
+summary.
 
 `keybindings.liveOutput` may be a single key string or an array of key strings.
+The global shortcut registered at extension load reads only your user-level config:
+load happens before any session context exists, so neither decision above is
+available there and none is assumed. An active run listens for its resolved config's
+keys regardless.
 If you change it while pi is already running, run `/reload` to refresh the
 registered global shortcut. Active Conduct runs also listen for the configured
 shortcut from the run's resolved config.
@@ -348,6 +453,7 @@ hooks before disposing each role session.
 src/
   index.ts        - Entry point, registers /conduct command
   config.ts       - Config loading and validation
+  consent.ts      - Per-repository consent for executable project config
   supervisor.ts   - Main workflow orchestrator (state machine + loop)
   agents.ts       - Isolated role sessions, retries, cancellation and disposal
   runtime.ts      - Shared providers/settings, routing and codemode/MCP allowlists
@@ -384,6 +490,32 @@ finished; mixed batches are rejected. Invalid submissions can be corrected,
 with up to two additional repair prompts. Strict prose/fenced JSON parsing is
 retained as a compatibility fallback for older prompts/providers. Existing
 structured artifacts and the version-1 workflow checkpoint format are preserved.
+
+### Handoff arguments are not coerced
+
+Since Pi 1.5.0, tool arguments are validated by `@earendil-works/pi-schema`, which
+*coerces* loosely typed input before the tool sees it: a bare string for an array
+property arrives as a one-item array, `"42"` becomes `42`. A handoff validates the
+arguments **as the model sent them**, read back from the transcript, so the strict
+schema is the same contract on every path — the tool, the fenced-JSON fallback, and
+the validators that re-check saved artifacts on resume. A submission Pi would have
+normalized is rejected, with a note naming the normalization so the model sends
+exact JSON types instead. Pi 1.0.4 rejected `"acceptanceCriteria": "..."`; Pi 1.8.0
+would have accepted it as `["..."]`; Conduct rejects it on both.
+
+The same strict check runs on the way *in*. `validateRoleOutput(role, value)` applies
+the semantic validator **and** the strict JSON Schema, and is the single entry point
+for live handoffs, the fenced-JSON fallback, and the validators that re-check saved
+plan/review/compliance artifacts on resume. Running only the semantic validator on
+saved artifacts left a weaker contract than the live path: a numeric `fieldsOrSignature`
+on a planned type passed on resume and failed live.
+
+### Resume is advertised only with a checkpoint
+
+A failed run reports `resumable` based on whether `state.json` was actually written.
+Preflight can fail before the checkpoint exists — an unreadable `HEAD`, or a diff over
+Pi's capture limit — and the summary then omits the `/conduct resume` line rather than
+pointing at a run directory that cannot be resumed.
 
 ## Artifact Storage
 
@@ -450,7 +582,20 @@ all artifacts as sensitive; tool outputs can contain source or credentials.
 
 ## Safety Policy
 
-- **Clean git tree required** by default before a run starts (§8).
+- **Repository configuration requires both Pi trust and Conduct consent** before
+  it can add executable checks, MCP servers, or codemode (§4). Saved Conduct
+  consent never overrides a Pi trust denial; see [Repository configuration
+  consent](#repository-configuration-consent).
+- **Clean git tree required** by default before a run starts (§8). A status
+  Conduct cannot read completely is treated as *not clean*, so an unanswerable
+  question never passes the check.
+- **Incomplete Git output fails closed** (§8): a truncated or failed diff, status,
+  or `HEAD` aborts rather than being recorded as complete, so review artifacts and
+  resume checkpoints cannot silently miss changes.
+- **One path base for the workspace snapshot** (§8): Git commands run from the
+  repository root, so a run started in a subdirectory still fingerprints and diffs
+  the whole workspace; see
+  [One path base](#one-path-base-for-the-workspace-snapshot).
 - **Dangerous shell commands are always blocked** in agent `bash` calls
   (`rm -rf /`, `rm -rf ~`, `chmod -R 777`, `curl|sh`, `sudo`, fork bombs,
   `dd of=/dev/`, `mkfs`, …). Implemented as a guarded `bash` tool
@@ -508,7 +653,7 @@ npm run check
 npm test
 ```
 
-Development dependencies pin Pi 1.0.4. CI checks Node 22/24 with the pinned SDK
+Development dependencies pin Pi 1.8.0. CI checks Node 22/24 with the pinned SDK
 and the latest published SDK. Tests exercise actual isolated SDK sessions with a
 synthetic streaming provider, real edits/checks and workflow resume, a local
 stdio MCP server, codemode guardrails, structured handoffs, routing, durable

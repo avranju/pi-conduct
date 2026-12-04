@@ -53,7 +53,7 @@ function commandFixture() {
   const events = new Map<string, (...args: unknown[]) => unknown>();
   let command!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
   const notices: string[] = [];
-  let resolveGit!: (value: { code: number; stdout: string; stderr: string; killed: boolean }) => void;
+  let resolveGit!: (value: { code: number; stdout: string; stderr: string; killed: boolean; truncated: boolean }) => void;
   let execCalls = 0;
   const git = new Promise((resolve) => { resolveGit = resolve; });
   const pi = {
@@ -88,7 +88,7 @@ describe("parent session coordination", () => {
     let shutdownFinished = false;
     const shutdown = Promise.resolve(f.events.get("session_shutdown")!({})).then(() => { shutdownFinished = true; });
     await Promise.resolve(); assert.equal(shutdownFinished, false);
-    f.resolveGit({ code: 1, stdout: "", stderr: "not a repository", killed: false });
+    f.resolveGit({ code: 1, stdout: "", stderr: "not a repository", killed: false, truncated: false });
     await Promise.all([first, shutdown]);
     assert.equal(shutdownFinished, true);
     assert.equal(f.events.get("tool_call")!({}), undefined);

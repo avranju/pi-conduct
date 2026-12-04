@@ -27,6 +27,9 @@ export async function runCheckCommand(
       stdout: result.stdout,
       stderr: result.stderr,
       durationMs: Date.now() - start,
+      // Pi caps exec output: report that the captured log is partial so the artifact and the
+      // model-facing summary do not present a truncated run as complete output.
+      ...(result.truncated ? { outputTruncated: true } : {}),
     };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Command execution failed";
@@ -111,8 +114,11 @@ export function summarizeCheckGroups(groups: CheckGroup[]): string {
       const stdout = truncate(result.stdout, 700);
       const stderr = truncate(result.stderr, 700);
       parts.push(`  [${cmdStatus}] ${result.command} (exit ${result.exitCode}, ${result.durationMs}ms)`);
+      if (result.outputTruncated) {
+        parts.push("    WARNING: output exceeded the capture limit; the log below is partial and the exit code may reflect the cap.");
+      }
       if (result.artifactPath) {
-        parts.push(`    Full output: ${result.artifactPath}`);
+        parts.push(`    ${result.outputTruncated ? "Partial" : "Full"} output: ${result.artifactPath}`);
       }
       if (stdout) {
         parts.push(`    stdout: ${stdout}`);
