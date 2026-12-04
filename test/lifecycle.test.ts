@@ -60,6 +60,7 @@ function commandFixture() {
     on: (event: string, handler: (...args: unknown[]) => unknown) => { events.set(event, handler); },
     registerCommand: (_name: string, spec: { handler: typeof command }) => { command = spec.handler; },
     registerEntryRenderer: () => {}, registerMessageRenderer: () => {}, registerShortcut: () => {},
+    appendUsage: () => {},
     exec: async () => { execCalls++; return git; },
   } as unknown as ExtensionAPI;
   const ctx = {

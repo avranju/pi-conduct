@@ -17,8 +17,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentRole, ConductConfig, ModelConfig, ModelSelection } from "./schemas.js";
 import { HANDOFF_NAMES } from "./handoffs.js";
-import { isTransientModelError } from "./utils.js";
-import { RunUsageLedger, getSessionMessages } from "./usage.js";
+import { isTransientModelError, SessionReportingError } from "./utils.js";
+import { RunUsageLedger, toUsageRecord, getSessionMessages } from "./usage.js";
 
 export type HostSettings = ReturnType<ExtensionAPI["getSettings"]>;
 export const ROLE_TOOLS: Record<AgentRole, string[]> = {
@@ -201,12 +201,27 @@ export async function createWorkflowAgentServices(config: ConductConfig, ctx: Ex
     settings: selectRoleSettings(config.sessions.inheritSettings ? pi.getSettings() : {}),
     runName: path.basename(root), projectTrusted: ctx.isProjectTrusted(),
     onSessionFinished: (role, label, attempt, session) => {
-      usage.record(role, label, attempt, session);
-      if (config.artifacts.keepTranscripts) {
+      const recorded = usage.record(role, label, attempt, session);
+      const archiveTranscript = () => {
+        if (!config.artifacts.keepTranscripts) return;
         const directory = path.join(root, "sessions");
         fs.mkdirSync(directory, { recursive: true });
         fs.writeFileSync(path.join(directory, `${session.sessionId}.json`), JSON.stringify(getSessionMessages(session), null, 2), { mode: 0o600 });
         fs.writeFileSync(path.join(directory, `${session.sessionId}.entries.json`), JSON.stringify(session.sessionManager.getEntries(), null, 2), { mode: 0o600 });
+      };
+      // Subagent sessions are separate AgentSessions the parent totals never saw. A session ID already in
+      // usage.json is ineligible to be reported again, so a resumed run cannot charge the parent twice;
+      // the saved ID marks replay-ineligible, it is not proof the parent ever accepted the record.
+      const failures: unknown[] = [];
+      try { if (recorded.isNew) pi.appendUsage(toUsageRecord(recorded.session)); } catch (error) { failures.push(error); }
+      // Parent accounting never gates transcript retention: attempt the configured copies even after an
+      // append failure, then surface the failure rather than reporting the session as fully recorded.
+      try { archiveTranscript(); } catch (error) { failures.push(error); }
+      // This runs inside the role attempt, so wrap the bookkeeping failures: agents.ts rethrows
+      // SessionReportingError rather than feeding the quoted cause to the transient-model classifier.
+      if (failures.length > 0) {
+        const detail = failures.map((error) => error instanceof Error ? error.message : String(error)).join("; ");
+        throw new SessionReportingError(`Conduct could not finish recording the ${role} session "${label}": ${detail}`, failures);
       }
     },
   };

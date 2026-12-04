@@ -28,6 +28,8 @@ describe("durable results and usage", () => {
       let messageOptions: unknown;
       const pi = {
         appendEntry: (type: string, data: unknown) => f.session.sessionManager.appendCustomEntry(type, data),
+        // Publishing a result card reports artifact state only; it never reports usage.
+        appendUsage: () => {},
         sendMessage: (message: { customType: string; content: string; display: boolean }, options: unknown) => {
           messageOptions = options;
           f.session.sessionManager.appendMessage({ role: "custom", ...message, timestamp: Date.now() });
@@ -53,16 +55,26 @@ describe("durable results and usage", () => {
     const f = await sessionFixture();
     try {
       const ledger = new RunUsageLedger(f.cwd);
-      ledger.record("coder", "coder 1", 1, f.session);
-      ledger.record("coder", "coder 1", 1, f.session);
+      const first = ledger.record("coder", "coder 1", 1, f.session);
+      assert.equal(first.isNew, true);
+      const duplicate = ledger.record("coder", "coder 1", 1, f.session);
+      assert.equal(duplicate.isNew, false);
       assert.equal(ledger.snapshot().sessions.length, 1);
       assert.equal(ledger.snapshot().totals.total, 20);
       const reopened = new RunUsageLedger(f.cwd);
       assert.deepEqual(reopened.snapshot(), ledger.snapshot());
+      // A restored ledger knows the session was already recorded, so it cannot report it again.
+      assert.equal(reopened.record("coder", "coder 1", 1, f.session).isNew, false);
       await f.session.prompt("Another synthetic request");
-      reopened.record("coder", "coder 1", 1, f.session);
+      // Known-session replacement still updates the artifact totals; it is not a new session.
+      assert.equal(reopened.record("coder", "coder 1", 1, f.session).isNew, false);
       assert.equal(reopened.snapshot().totals.total, 40);
       assert.equal(reopened.snapshot().totals.cost, 0.004);
+      // The returned row is detached, so callers cannot corrupt ledger state.
+      const snapshot = reopened.record("coder", "coder 1", 1, f.session).session;
+      snapshot.models.push("other/model");
+      snapshot.total = 999;
+      assert.equal(reopened.snapshot().totals.total, 40);
       assert.deepEqual(reopened.snapshot().sessions[0]?.models, ["conduct-test/test"]);
       assert.ok(reopened.snapshot().sessions[0]?.sessionFile);
       assert.equal(fs.existsSync(path.join(f.cwd, "usage.json.tmp")), false);

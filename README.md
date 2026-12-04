@@ -580,6 +580,38 @@ compaction/context-edit boundaries and usage entries. `artifacts.keepTranscripts
 run-directory transcript copies, not Pi's underlying role-session files. Treat
 all artifacts as sensitive; tool outputs can contain source or credentials.
 
+### Subagent spend reaches the parent session
+
+Every newly finished attempt is also reported to the parent Pi session with
+`pi.appendUsage()`, so the footer's cost and `/session` include Conduct subagent
+spend that the parent's own messages never carried. These records are accounting
+only: they are not conversation messages and are never sent to the LLM. Reporting
+is independent of `artifacts.keepTranscripts`.
+
+A role session can mix physical models across retries, continuations, and
+compaction, and `usage.json` keeps only session-aggregate amounts (`models[]` is a
+list of identities, not per-model amounts). Parent accounting therefore reports one
+aggregate per session in `pi-conduct` buckets named for the role —
+`pi-conduct/planner`, `pi-conduct/coder`, `pi-conduct/reviewer` — with the label,
+attempt, session ID, and every known physical model in the record note, rather than
+charging one physical model the whole session or repeating full totals per model.
+No per-model amounts are retained, so a per-model split cannot be recovered later:
+`usage.json` and the record notes name the models a session touched, not what each
+one cost.
+
+Reporting is at-most-once and run-scoped: sessions already in `usage.json` are
+carried forward into Conduct's totals without being charged to the parent again,
+even when the run resumes in a different parent Pi session, and a new session is
+reported once even if it reuses a previous role, label, or attempt number.
+`usage.json` remains the authoritative artifact — this is additive reporting, not a
+transactional replacement for it. A session ID in `usage.json` marks that session
+ineligible for reporting; it is not proof the parent received it, so sessions saved
+before this feature or after a failed append are not backfilled, and the saved ID
+only prevents a replay that would double-count. A failed parent append still leaves
+the configured transcript copies in place, and it is reported as a Conduct
+bookkeeping failure rather than retried as a transient model error, so a hook that
+fails with a network-shaped message cannot silently re-run a completed attempt.
+
 ## Safety Policy
 
 - **Repository configuration requires both Pi trust and Conduct consent** before

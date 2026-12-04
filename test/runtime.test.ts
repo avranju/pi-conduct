@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { SessionManager, ModelRegistry, type AgentSession, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, ModelRegistry, type AgentSession, type ExtensionAPI, type ExtensionCommandContext, type UsageRecord } from "@earendil-works/pi-coding-agent";
 import { createRoleSession, disposeRoleSession, runPlanner } from "../src/agents.js";
 import { createWorkflowAgentServices, createRoleRouter, inheritProviders, roleExtensions, roleMcpConfig, selectRoleSettings } from "../src/runtime.js";
 import { loadConfig, validateConfig, mergeConfig } from "../src/config.js";
 import { DEFAULT_CONFIG } from "../src/schemas.js";
 import { createHandoff } from "../src/handoffs.js";
+import { toUsageRecord } from "../src/usage.js";
 import { plan, tempDirectory, testRuntime, testConfig, toolCall } from "./helpers.js";
 
 const directories: string[] = [];
@@ -88,7 +89,11 @@ describe("role runtime isolation", () => {
     const cwd = temp(); const agentDir = temp(); const root = temp(); const config = testConfig();
     const host = await testRuntime(agentDir, () => [toolCall("submit_plan", plan)]);
     const ctx = { cwd, modelRegistry: new ModelRegistry(host.runtime), isProjectTrusted: () => false } as ExtensionCommandContext;
-    const pi = { getSettings: () => ({ transport: "sse", retry: { enabled: false }, extensions: ["not-inherited"] }) } as unknown as ExtensionAPI;
+    const appended: UsageRecord[] = [];
+    const pi = {
+      getSettings: () => ({ transport: "sse", retry: { enabled: false }, extensions: ["not-inherited"] }),
+      appendUsage: (record: UsageRecord) => { appended.push(record); },
+    } as unknown as ExtensionAPI;
     const services = await createWorkflowAgentServices(config, ctx, pi, root, undefined, agentDir);
     assert.equal(services.settings.extensions, undefined); assert.equal(services.settings.transport, "sse");
     assert.notEqual(services.modelRuntime, host.runtime); assert.equal(services.projectTrusted, false);
@@ -96,6 +101,9 @@ describe("role runtime isolation", () => {
     const result = await runPlanner("Plan", config, ctx, undefined, undefined, services);
     assert.equal(result.valid, true);
     const session = services.usage.snapshot().sessions[0]!;
+    // One finished session reports exactly one aggregate record to the parent.
+    assert.equal(appended.length, 1);
+    assert.deepEqual(appended[0], toUsageRecord(session));
     const messages = JSON.parse(fs.readFileSync(path.join(root, "sessions", `${session.sessionId}.json`), "utf8"));
     const entries = JSON.parse(fs.readFileSync(path.join(root, "sessions", `${session.sessionId}.entries.json`), "utf8"));
     assert.ok(messages.some((message: { role: string }) => message.role === "assistant"));
@@ -235,5 +243,145 @@ describe("Conduct role routing", () => {
     const auth = route({ ...request, reason: "retry", failed: { model, message: { errorMessage: "Invalid API key" }, thinkingLevel: "low" } as never });
     assert.equal(auth.thinkingLevel, "low");
     assert.equal(auth.state, undefined);
+  });
+});
+
+describe("parent usage accounting", () => {
+  /** A real parent AgentSession driven by the production callback, so assertions use Pi's own totals. */
+  async function accountingFixture(options: { keepTranscripts?: boolean; appendUsage?: (record: UsageRecord) => void } = {}) {
+    const root = temp(); const cwd = temp(); const agentDir = temp(); const config = testConfig();
+    if (options.keepTranscripts === false) config.artifacts.keepTranscripts = false;
+    const host = await testRuntime(agentDir, () => []);
+    const ctx = { cwd, modelRegistry: new ModelRegistry(host.runtime), isProjectTrusted: () => false } as ExtensionCommandContext;
+    const parentCwd = temp(); const parentAgentDir = temp();
+    const parentProvider = await testRuntime(parentAgentDir, () => [{ type: "text", text: "Synthetic parent reply" }]);
+    const parent = await createRoleSession(parentCwd, config.models.coder, [], config.safety, {
+      modelRuntime: parentProvider.runtime, agentDir: parentAgentDir,
+      sessionManager: SessionManager.create(parentCwd, path.join(parentCwd, "sessions")),
+    });
+    await parent.prompt("Synthetic parent prompt");
+    const baseline = parent.getSessionStats();
+    const appended: UsageRecord[] = [];
+    const pi = {
+      getSettings: () => ({}),
+      appendUsage: (record: UsageRecord) => {
+        appended.push(record);
+        options.appendUsage?.(record);
+        parent.sessionManager.appendUsage(record.kind, record.provider, record.model, record.usage, record.note);
+      },
+    } as unknown as ExtensionAPI;
+    // Recreating services from the same run directory is what a resume does.
+    const createServices = () => createWorkflowAgentServices(config, ctx, pi, root, undefined, agentDir);
+    const services = await createServices();
+    const children: AgentSession[] = [];
+    return {
+      root, parent, baseline, appended, services, createServices,
+      async child() {
+        const created = await roleSession("coder");
+        children.push(created.session);
+        return created;
+      },
+      async cleanup() {
+        for (const session of children.splice(0)) await disposeRoleSession(session);
+        await disposeRoleSession(parent);
+      },
+    };
+  }
+
+  it("charges each new child session to the parent once, keyed by session ID", async () => {
+    const f = await accountingFixture({ keepTranscripts: false });
+    try {
+      const child = await f.child();
+      const contextBefore = f.parent.sessionManager.buildSessionContext().messages;
+      f.services.onSessionFinished("coder", "coder 1", 1, child.session);
+      assert.equal(f.appended.length, 1);
+      const row = f.services.usage.snapshot().sessions[0]!;
+      assert.equal(f.appended[0]?.kind, "conduct-subagent");
+      assert.equal(f.appended[0]?.model, "coder");
+      assert.deepEqual(f.appended[0], toUsageRecord(row));
+      // Usage entries are accounting, not conversation: the parent's LLM context is unchanged.
+      assert.deepEqual(f.parent.sessionManager.buildSessionContext().messages, contextBefore);
+      assert.ok(f.baseline.tokens.total > 0, "the parent already carries its own spend");
+      const after = f.parent.getSessionStats();
+      assert.equal(after.tokens.input - f.baseline.tokens.input, row.input);
+      assert.equal(after.tokens.output - f.baseline.tokens.output, row.output);
+      assert.equal(after.tokens.cacheRead - f.baseline.tokens.cacheRead, row.cacheRead);
+      assert.equal(after.tokens.cacheWrite - f.baseline.tokens.cacheWrite, row.cacheWrite);
+      assert.equal(after.tokens.total - f.baseline.tokens.total, row.total);
+      assert.ok(Math.abs((after.cost - f.baseline.cost) - row.cost) < 1e-9);
+      // Reporting is independent of transcript retention.
+      assert.equal(fs.existsSync(path.join(f.root, "sessions")), false);
+
+      // Repeating the callback for one session must not charge the parent twice.
+      f.services.onSessionFinished("coder", "coder 1", 1, child.session);
+      assert.equal(f.appended.length, 1);
+      const repeated = f.parent.getSessionStats();
+      assert.deepEqual(repeated.tokens, after.tokens);
+      assert.equal(repeated.cost, after.cost);
+
+      // A resumed run restores the ledger from usage.json and must not replay that session.
+      const resumed = await f.createServices();
+      const before = f.services.usage.snapshot();
+      const restored = resumed.usage.snapshot();
+      assert.deepEqual(restored.sessions.map((entry) => [entry.sessionId, entry.total, entry.cost]), before.sessions.map((entry) => [entry.sessionId, entry.total, entry.cost]));
+      assert.deepEqual(restored.totals, before.totals);
+      resumed.onSessionFinished("coder", "coder 1", 1, child.session);
+      assert.equal(f.appended.length, 1);
+
+      // Deduplication is by session ID, so a distinct session with the same label/attempt is new.
+      const second = await f.child();
+      assert.notEqual(second.session.sessionId, child.session.sessionId);
+      resumed.onSessionFinished("coder", "coder 1", 1, second.session);
+      assert.equal(f.appended.length, 2);
+      assert.ok(f.appended[1]?.note?.includes(second.session.sessionId));
+      const combined = resumed.usage.snapshot().totals;
+      const finalStats = f.parent.getSessionStats();
+      assert.equal(finalStats.tokens.total - f.baseline.tokens.total, combined.total);
+      assert.ok(Math.abs((finalStats.cost - f.baseline.cost) - combined.cost) < 1e-9);
+    } finally { await f.cleanup(); }
+  });
+
+  it("keeps usage.json authoritative when parent reporting fails and never replays it", async () => {
+    const f = await accountingFixture({ keepTranscripts: true, appendUsage: () => { throw new Error("parent unavailable"); } });
+    try {
+      const child = await f.child();
+      assert.throws(() => f.services.onSessionFinished("coder", "coder 1", 1, child.session), /parent unavailable/);
+      // A failed parent append must not cost the run its configured transcript copies: production resume
+      // never re-finalizes an already disposed session, so the copies have to exist right now.
+      const directory = path.join(f.root, "sessions");
+      const messages = JSON.parse(fs.readFileSync(path.join(directory, `${child.session.sessionId}.json`), "utf8")) as Array<{ role: string }>;
+      const entries: unknown[] = JSON.parse(fs.readFileSync(path.join(directory, `${child.session.sessionId}.entries.json`), "utf8"));
+      assert.ok(messages.some((message) => message.role === "assistant"));
+      assert.ok(entries.length > 0);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.root, "usage.json"), "utf8")) as { sessions: Array<{ sessionId: string }> };
+      assert.deepEqual(saved.sessions.map((entry) => entry.sessionId), [child.session.sessionId]);
+      const resumed = await f.createServices();
+      assert.deepEqual(resumed.usage.snapshot().sessions.map((entry) => entry.sessionId), [child.session.sessionId]);
+      resumed.onSessionFinished("coder", "coder 1", 1, child.session);
+      assert.equal(f.appended.length, 1, "the failed session is not retried or replayed");
+      assert.equal(f.parent.getSessionStats().tokens.total, f.baseline.tokens.total);
+    } finally { await f.cleanup(); }
+  });
+
+  it("surfaces a parent append failure instead of retrying the role as a transient model error", async () => {
+    const cwd = temp(); const agentDir = temp(); const root = temp(); const config = testConfig();
+    // Role retries are on and the hook fails with a message the transient classifier accepts.
+    config.retry.enabled = true; config.retry.maxRetries = 2; config.retry.baseDelayMs = 1; config.retry.maxDelayMs = 2;
+    const host = await testRuntime(agentDir, () => [toolCall("submit_plan", plan)]);
+    const ctx = { cwd, modelRegistry: new ModelRegistry(host.runtime), isProjectTrusted: () => false } as ExtensionCommandContext;
+    const appended: UsageRecord[] = [];
+    const pi = {
+      getSettings: () => ({}),
+      appendUsage: (record: UsageRecord) => { appended.push(record); throw new Error("write EPIPE"); },
+    } as unknown as ExtensionAPI;
+    const services = await createWorkflowAgentServices(config, ctx, pi, root, undefined, agentDir);
+    services.createSessionManager = () => SessionManager.create(cwd, path.join(agentDir, "sessions"));
+    await assert.rejects(runPlanner("Plan", config, ctx, undefined, undefined, services), /EPIPE/);
+    // The accounting failure is not a model failure: the attempt is not re-run, so it neither creates a
+    // second session nor charges the parent a second time.
+    assert.equal(host.requests, 1);
+    assert.equal(appended.length, 1);
+    const saved = JSON.parse(fs.readFileSync(path.join(root, "usage.json"), "utf8")) as { sessions: Array<{ sessionId: string }> };
+    assert.equal(saved.sessions.length, 1);
   });
 });

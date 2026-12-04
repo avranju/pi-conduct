@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, UsageRecord } from "@earendil-works/pi-coding-agent";
 import type { AgentRole } from "./schemas.js";
 
 export interface UsageTotals {
@@ -37,6 +37,9 @@ export function getSessionMessages(session: AgentSession) {
   return session.sessionManager.getEntries().flatMap((entry) => entry.type === "message" ? [entry.message] : []);
 }
 
+/** A recorded artifact row plus whether its session ID was new to this ledger. */
+export interface RecordedSessionUsage { session: RoleSessionUsage; isNew: boolean; }
+
 /** Persist each finished session, including failed/retried sessions, across workflow resumes. */
 export class RunUsageLedger {
   private readonly sessions = new Map<string, RoleSessionUsage>();
@@ -56,25 +59,64 @@ export class RunUsageLedger {
       }
     }
   }
-  record(role: AgentRole, label: string, attempt: number, session: AgentSession): void {
+  record(role: AgentRole, label: string, attempt: number, session: AgentSession): RecordedSessionUsage {
     const stats = session.getSessionStats();
     const models = [...new Set(getSessionMessages(session).flatMap((message) =>
       message.role === "assistant" ? [`${message.provider}/${message.model}`] : [],
     ))];
-    this.sessions.set(stats.sessionId, {
+    const recorded: RoleSessionUsage = {
       role, label, attempt, sessionId: stats.sessionId, sessionFile: stats.sessionFile,
       models, ...stats.tokens, cost: stats.cost,
-    });
+    };
+    // Saved session IDs are the boundary for parent reporting: a session already in usage.json is
+    // ineligible to be appended again, so a resumed run cannot charge the parent twice. The saved ID
+    // marks a session replay-ineligible; it does not prove the parent accepted a record for it.
+    const isNew = !this.sessions.has(stats.sessionId);
+    this.sessions.set(stats.sessionId, recorded);
     if (this.root) {
       const file = path.join(this.root, "usage.json");
       fs.writeFileSync(`${file}.tmp`, JSON.stringify(this.snapshot(), null, 2), { mode: 0o600 });
       fs.renameSync(`${file}.tmp`, file);
     }
+    // Report only after the artifact is durable: a persistence failure must not leave a session
+    // eligible for a later replay that would charge the parent twice.
+    return { session: structuredClone(recorded), isNew };
   }
   snapshot(): RunUsage {
     const sessions = [...this.sessions.values()].map((value) => structuredClone(value));
     return { version: 1, sessions, totals: totalUsage(sessions) };
   }
+}
+
+/**
+ * Map one finished Conduct session onto a parent-Pi usage record.
+ *
+ * A role session can mix physical models across retries, continuations, and compaction, while the
+ * ledger keeps only session-aggregate amounts (models[] carries identities, not per-model amounts).
+ * Reporting one aggregate per session therefore attributes it to the synthetic
+ * `pi-conduct/<role>` bucket and lists the known physical models in the note, instead of charging a
+ * single physical model the whole session or repeating full totals once per model.
+ *
+ * Pi's `Usage` is built field by field: Conduct's `total` is `totalTokens`, and its flat dollar
+ * `cost` is the aggregate `cost.total`. The per-category costs and the optional token splits
+ * (cacheWrite1h, reasoning, imageOutput) and `totalFromProvider` are not retained by the ledger, so
+ * they stay zero/absent rather than invented; those splits are subsets of the reported totals.
+ */
+export function toUsageRecord(session: RoleSessionUsage): UsageRecord {
+  return {
+    kind: "conduct-subagent",
+    provider: "pi-conduct",
+    model: session.role,
+    usage: {
+      input: session.input,
+      output: session.output,
+      cacheRead: session.cacheRead,
+      cacheWrite: session.cacheWrite,
+      totalTokens: session.total,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: session.cost },
+    },
+    note: `${session.label} (attempt ${session.attempt}, session ${session.sessionId}); models: ${session.models.length > 0 ? session.models.join(", ") : "unknown"}`,
+  };
 }
 
 export function formatUsage(usage: UsageTotals): string {

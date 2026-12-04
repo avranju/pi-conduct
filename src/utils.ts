@@ -320,6 +320,21 @@ export function isTransientModelError(
 }
 
 /**
+ * A finished-session bookkeeping failure (parent usage append or transcript archive). It is not a
+ * model or transport failure, so the role retry wrapper rethrows it instead of classifying it: its
+ * message can quote an underlying error that looks transient (an EPIPE from the parent hook, say)
+ * while re-running a completed attempt could not fix it. The original causes are kept intact.
+ */
+export class SessionReportingError extends Error {
+  readonly causes: readonly unknown[];
+  constructor(message: string, causes: readonly unknown[]) {
+    super(message, { cause: causes.length === 1 ? causes[0] : causes });
+    this.name = "SessionReportingError";
+    this.causes = [...causes];
+  }
+}
+
+/**
  * Compute the exponential-backoff delay for a retry attempt (1-indexed),
  * capped by `maxDelayMs`.
  */

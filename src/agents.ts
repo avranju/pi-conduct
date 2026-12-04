@@ -21,7 +21,7 @@ import {
   roleExtensions, routedRoleModel, selectRoleSettings, ROLE_TOOLS,
   type HostSettings, type WorkflowAgentServices,
 } from "./runtime.js";
-import { parseJson, isTransientModelError, retryDelayFor, sleep } from "./utils.js";
+import { parseJson, isTransientModelError, retryDelayFor, sleep, SessionReportingError } from "./utils.js";
 
 export interface AgentProgressObserver {
   observeAgent(session: AgentSession): () => void;
@@ -148,6 +148,9 @@ export async function withTransientRetry<T extends RetryableResult>(
     } catch (error) {
       lastThrown = error;
       lastResult = undefined;
+      // onSessionFinished runs inside the attempt, so its bookkeeping failures arrive here too. They are
+      // not model traffic: surface them instead of retrying a finished attempt on an accounting error.
+      if (error instanceof SessionReportingError) throw error;
       if (!isTransientModelError(error instanceof Error ? error.message : String(error), retry.retryableErrorPatterns)) throw error;
     }
     const elapsed = Date.now() - startedAt;

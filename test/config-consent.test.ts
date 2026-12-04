@@ -75,7 +75,7 @@ function fixture(cwd: string, approved: boolean, trusted = true): Fixture {
     on: (event: string, handler: (...args: unknown[]) => unknown) => { events.set(event, handler); },
     registerCommand: (_name: string, spec: { handler: typeof command }) => { command = spec.handler; },
     registerEntryRenderer: () => {}, registerMessageRenderer: () => {}, registerShortcut: () => {},
-    sendMessage: () => {}, appendEntry: () => {}, exec,
+    sendMessage: () => {}, appendEntry: () => {}, appendUsage: () => {}, exec,
   } as unknown as ExtensionAPI;
   const ctx = {
     mode: "tui", cwd, isIdle: () => true, hasPendingMessages: () => false,

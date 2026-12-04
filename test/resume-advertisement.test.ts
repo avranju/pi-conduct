@@ -72,6 +72,7 @@ function fixture(cwd: string, options: { truncateDiff?: boolean } = {}): Fixture
     registerCommand: (_name: string, spec: { handler: typeof command }) => { command = spec.handler; },
     registerEntryRenderer: () => {}, registerMessageRenderer: () => {}, registerShortcut: () => {},
     sendMessage: () => {}, appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); },
+    appendUsage: () => {},
     exec,
   } as unknown as ExtensionAPI;
   const ctx = {
