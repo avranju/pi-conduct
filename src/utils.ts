@@ -238,8 +238,8 @@ export function hasNonMinorFindings(review: ReviewResult): boolean {
 // be retried. Mirrors the transient-error heuristics used by the Pi SDK's own
 // in-turn retry (overloaded / rate limit / 5xx / network / fetch / socket /
 // stream / websocket failures) and adds common Node fetch error codes. Quota,
-// billing, and authentication failures are NOT retryable — retrying will not
-// help and only delays surfacing the real problem.
+// subscription/usage-limit, billing, and authentication failures are NOT
+// retryable — retrying will not help and only delays surfacing the real problem.
 
 const TRANSIENT_ERROR_PATTERNS: RegExp[] = [
   /overloaded/i,
@@ -283,6 +283,9 @@ const NON_RETRYABLE_ERROR_PATTERNS: RegExp[] = [
   /GoUsageLimitError/i,
   /FreeUsageLimitError/i,
   /monthly usage limit reached/i,
+  /usage[_ -]?limit/i,
+  /\busage_not_included\b/i,
+  /\b(?:reached|hit) (?:your|their) (?:[\w-]+\s+){0,2}(?:subscription|plan|monthly|weekly|daily|spend(?:ing)?)(?:\s+sharing)?\s+limit\b/i,
   /available balance/i,
   /\b401\b/,
   /\b403\b/,
@@ -296,7 +299,7 @@ const NON_RETRYABLE_ERROR_PATTERNS: RegExp[] = [
 /**
  * Returns true when an error message looks like a transient model/transport
  * failure that might succeed on retry (e.g. a crashed inference server coming
- * back up). Non-retryable failures (auth, quota, context overflow) return false.
+ * back up). Non-retryable failures (auth, quota, usage limit, context overflow) return false.
  */
 export function isTransientModelError(
   errorMessage: string | undefined,

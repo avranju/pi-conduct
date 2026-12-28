@@ -183,6 +183,22 @@ describe("structured agent handoffs", () => {
     assert.deepEqual(services.usage.snapshot().sessions.map((session) => session.models), [["conduct-test/test"], ["conduct-test/fallback"]]);
   });
 
+  it("attempts a role failing with a usage-limit error once without retrying or switching to fallback", async () => {
+    const f = fixture(); f.config.retry.enabled = true; f.config.retry.maxRetries = 4; f.config.retry.baseDelayMs = 0;
+    f.config.models.reviewer.routing = { fallback: { provider: "conduct-test", model: "fallback", thinkingLevel: "off" } };
+    const provider = await testRuntime(f.agentDir, () => {
+      throw new Error(
+        "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.",
+      );
+    });
+    const services = servicesFor(f.cwd, f.agentDir, f.config, provider.runtime);
+    const result = await runReviewer("Review", f.config, f.ctx, undefined, undefined, services);
+    assert.equal(result.interrupted, true);
+    assert.equal(result.valid, false);
+    assert.equal(provider.requests, 1);
+    assert.deepEqual(services.usage.snapshot().sessions.map((session) => session.models), [["conduct-test/test"]]);
+  });
+
   it("preserves transcript metadata rather than projecting it down to text", () => {
     const message = { role: "assistant", model: "example", provider: "unit", usage: { totalTokens: 5 }, errorMessage: "error", content: [] };
     assert.deepEqual(JSON.parse(serializeTranscript([message])), [message]);

@@ -29,9 +29,46 @@ describe("isTransientModelError", () => {
 
   it("rejects auth / quota / context overflow", () => {
     assert.equal(isTransientModelError("401 Unauthorized"), false);
+    assert.equal(isTransientModelError("403 Forbidden"), false);
     assert.equal(isTransientModelError("insufficient_quota"), false);
+    assert.equal(isTransientModelError("quota exceeded"), false);
+    assert.equal(isTransientModelError("billing account disabled"), false);
+    assert.equal(isTransientModelError("GoUsageLimitError"), false);
+    assert.equal(isTransientModelError("FreeUsageLimitError"), false);
+    assert.equal(isTransientModelError("monthly usage limit reached"), false);
     assert.equal(isTransientModelError("context length exceeded"), false);
     assert.equal(isTransientModelError("invalid api key"), false);
+  });
+
+  it("classifies subscription and usage-limit exhaustion as non-transient even with 429 / rate-limit text", () => {
+    const subscriptionSharingLimit =
+      "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.";
+    assert.equal(isTransientModelError(subscriptionSharingLimit), false);
+    assert.equal(isTransientModelError(`429 Too Many Requests: ${subscriptionSharingLimit}`), false);
+    assert.equal(isTransientModelError("Rate limit exceeded (429): usage limit resets in 3 hours"), false);
+    assert.equal(isTransientModelError("HTTP 429: usage_limit_reached"), false);
+    assert.equal(isTransientModelError("429: subscription_sharing_usage_limit_exceeded"), false);
+    assert.equal(isTransientModelError("subscription_sharing_workplace_individual_usage_limit_exceeded"), false);
+    assert.equal(isTransientModelError("429: usage-limit exceeded"), false);
+    assert.equal(isTransientModelError("usage_not_included"), false);
+    assert.equal(isTransientModelError("The ChatGPT user has reached their Subscription Sharing limit."), false);
+    assert.equal(isTransientModelError("You have reached your monthly spend limit"), false);
+    assert.equal(isTransientModelError("429: You hit your weekly limit"), false);
+    assert.equal(isTransientModelError("429: You reached your daily limit"), false);
+    // Non-retryable patterns also win over user-supplied retryable patterns.
+    assert.equal(isTransientModelError(subscriptionSharingLimit, ["chatgpt"]), false);
+  });
+
+  it("keeps plain rate-limit, 429, overloaded, and 5xx errors transient", () => {
+    assert.equal(isTransientModelError("Rate limit exceeded"), true);
+    assert.equal(isTransientModelError("HTTP 429 Too Many Requests"), true);
+    assert.equal(isTransientModelError("429"), true);
+    assert.equal(isTransientModelError("The model is overloaded, please try again"), true);
+    assert.equal(isTransientModelError("HTTP 502 Bad Gateway"), true);
+    // Tight limit phrasing must not swallow plain rate-limit messages.
+    assert.equal(isTransientModelError("The user has reached their rate limit"), true);
+    assert.equal(isTransientModelError("You have reached your daily rate limit, try again shortly"), true);
+    assert.equal(isTransientModelError("The user has reached their request limit (429)"), true);
   });
 
   it("returns false for unknown / undefined", () => {
@@ -99,6 +136,27 @@ describe("withTransientRetry", () => {
       async () => {
         calls++;
         return { interrupted: true, errors: ["Planner agent error: 401 Unauthorized"] };
+      },
+      baseRetry,
+      undefined,
+      undefined,
+    );
+    assert.equal(calls, 1);
+    assert.equal(result.interrupted, true);
+  });
+
+  it("does NOT retry subscription usage-limit errors even with a 429 prefix", async () => {
+    let calls = 0;
+    const result = await withTransientRetry<R>(
+      "reviewer",
+      async () => {
+        calls++;
+        return {
+          interrupted: true,
+          errors: [
+            "reviewer agent error: 429 The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.",
+          ],
+        };
       },
       baseRetry,
       undefined,

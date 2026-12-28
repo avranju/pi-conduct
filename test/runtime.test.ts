@@ -243,6 +243,20 @@ describe("Conduct role routing", () => {
     const auth = route({ ...request, reason: "retry", failed: { model, message: { errorMessage: "Invalid API key" }, thinkingLevel: "low" } as never });
     assert.equal(auth.thinkingLevel, "low");
     assert.equal(auth.state, undefined);
+    const usageLimit = route({
+      ...request,
+      reason: "retry",
+      failed: {
+        model,
+        message: {
+          errorMessage:
+            "429 The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.",
+        },
+        thinkingLevel: "low",
+      } as never,
+    });
+    assert.equal(usageLimit.thinkingLevel, "low");
+    assert.equal(usageLimit.state, undefined);
   });
 });
 

@@ -331,7 +331,7 @@ export interface ModelConfig extends ModelSelection {
   /** Opt-in virtual routing. Each session switches at most once to continuation. */
   routing?: {
     continuation?: ModelSelection;
-    /** Used only for transient provider failures, not quota/auth/schema failures. */
+    /** Used only for transient provider failures, not quota/usage-limit/auth/schema failures. */
     fallback?: ModelSelection;
   };
 }
