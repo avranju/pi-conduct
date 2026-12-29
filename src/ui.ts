@@ -170,6 +170,11 @@ export class ConductProgress {
     return lines;
   }
 
+  observeExternal(info: { role: string; executable: string }): void {
+    // The existing active-step timer supplies elapsed time; there is no model stream to attach.
+    this.setActivity(`Running external ${info.role}: ${info.executable.replace(/[\u0000-\u001f\u007f]/g, "?")}`);
+  }
+
   isShowingDetails(): boolean {
     return this.detailDialogOpen;
   }

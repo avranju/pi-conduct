@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, UsageRecord } from "@earendil-works/pi-coding-agent";
@@ -18,6 +19,7 @@ export interface RoleSessionUsage extends UsageTotals {
   sessionId: string;
   sessionFile?: string;
   models: string[];
+  usageUnknown?: true;
 }
 export interface RunUsage {
   version: 1;
@@ -68,11 +70,17 @@ export class RunUsageLedger {
       role, label, attempt, sessionId: stats.sessionId, sessionFile: stats.sessionFile,
       models, ...stats.tokens, cost: stats.cost,
     };
+    return this.store(recorded);
+  }
+  recordExternal(role: AgentRole, label: string): void {
+    this.store({ role, label, attempt: 1, sessionId: randomUUID(), models: [], usageUnknown: true, ...totalUsage([]) });
+  }
+  private store(recorded: RoleSessionUsage): RecordedSessionUsage {
     // Saved session IDs are the boundary for parent reporting: a session already in usage.json is
     // ineligible to be appended again, so a resumed run cannot charge the parent twice. The saved ID
     // marks a session replay-ineligible; it does not prove the parent accepted a record for it.
-    const isNew = !this.sessions.has(stats.sessionId);
-    this.sessions.set(stats.sessionId, recorded);
+    const isNew = !this.sessions.has(recorded.sessionId);
+    this.sessions.set(recorded.sessionId, recorded);
     if (this.root) {
       const file = path.join(this.root, "usage.json");
       fs.writeFileSync(`${file}.tmp`, JSON.stringify(this.snapshot(), null, 2), { mode: 0o600 });

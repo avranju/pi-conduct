@@ -362,6 +362,28 @@ shortcut from the run's resolved config.
 | `artifacts.root` | Root directory for run artifacts | `.pi/conduct/runs` |
 | `keybindings.liveOutput` | Key(s) to open/close live sub-agent output | macOS: `["f12"]`; other platforms: `["ctrl+alt+d"]` |
 
+### External CLI roles
+
+Each of `models.planner`, `models.coder`, and `models.reviewer` can instead run an external agent. Replace that role's model entry (don't combine the two):
+
+```json
+{
+  "models": {
+    "coder": {
+      "command": ["some-agent-cli", "-p", "{prompt}", "--model", "some-model"],
+      "timeoutMs": 3600000,
+      "env": { "EXAMPLE": "value" }
+    }
+  }
+}
+```
+
+Conduct starts the argv directly in the project directory, without a shell. Each literal `{prompt}` in the arguments is replaced with the role prompt as part of that argument. If no argument contains it, Conduct writes the prompt to stdin and closes it; use e.g. `["some-agent-cli", "--read-stdin"]` with whatever stdin flag the CLI actually supports. Stdin is preferable for large prompts because operating systems limit the size of argv. The CLI owns its model, tools, and agent loop. It must emit a handoff JSON object to stdout; send diagnostics to stderr. The timeout defaults to one hour. `env` overrides the inherited environment; Conduct doesn't inject provider credentials.
+
+**External agents run with your full privileges, under their own tool policies. Conduct's safe-bash restrictions do not apply.** Repo-supplied commands require Pi project trust and Conduct consent, just like other executable config. Check the command, arguments and environment before approving it. Saved config includes `env` verbatim; don't put secrets there.
+
+The progress widget shows the executable and elapsed time, not live token output. The normal transcript file (when enabled) retains configured argv with `{prompt}` unexpanded, duration, exit status, and stdout/stderr, each capped at 256 KiB of head and tail plus a truncation marker. The handoff must be intact in retained stdout. `usage.json` marks external usage unknown and excludes it from measured token/cost totals. Failed external runs are not automatically retried: the program may already have made changes. On timeout or cancellation, Conduct stops the process group on POSIX (direct child only on Windows); descendants that start a new process group are outside that boundary.
+
 ### Provider integration and optional model routing
 
 One dedicated `ModelRuntime` is reused for a workflow's role sessions and retries.

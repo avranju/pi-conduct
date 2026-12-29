@@ -15,7 +15,9 @@ import {
   type ModelRoute,
   type ModelRouteRequest,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentRole, ConductConfig, ModelConfig, ModelSelection } from "./schemas.js";
+import { AGENT_ROLES, isExternalRole, type AgentRole, type ConductConfig, type ModelConfig, type ModelSelection } from "./schemas.js";
+import { roleConfigErrors } from "./config.js";
+import { checkExternalExecutable } from "./external.js";
 import { HANDOFF_NAMES } from "./handoffs.js";
 import { isTransientModelError, SessionReportingError } from "./utils.js";
 import { RunUsageLedger, toUsageRecord, getSessionMessages } from "./usage.js";
@@ -183,15 +185,28 @@ export interface WorkflowAgentServices {
 }
 
 export async function createWorkflowAgentServices(config: ConductConfig, ctx: ExtensionCommandContext, pi: ExtensionAPI, root: string, signal?: AbortSignal, agentDir = getAgentDir()): Promise<WorkflowAgentServices> {
+  const errors = roleConfigErrors(config);
+  if (errors.length) throw new Error(errors.join("; "));
+  for (const role of AGENT_ROLES) {
+    const selection = config.models[role];
+    if (isExternalRole(selection) && !checkExternalExecutable(selection, ctx.cwd)) {
+      throw new Error(`External ${role} executable not found or not executable: ${selection.command[0]}`);
+    }
+  }
+  const selections = Object.values(config.models).flatMap((model) =>
+    isExternalRole(model) ? [] : [model, model.routing?.continuation, model.routing?.fallback],
+  ).filter((model): model is ModelSelection => model !== undefined);
   const modelRuntime = await ModelRuntime.create({
-    authPath: path.join(agentDir, "auth.json"), modelsPath: path.join(agentDir, "models.json"), signal,
+    authPath: path.join(agentDir, "auth.json"), modelsPath: path.join(agentDir, "models.json"),
+    refreshOnCreate: selections.length > 0, signal,
   });
-  const selections = Object.values(config.models).flatMap((model) => [model, model.routing?.continuation, model.routing?.fallback]).filter((model): model is ModelSelection => model !== undefined);
-  if (config.sessions.inheritProviders) await inheritProviders(modelRuntime, ctx.modelRegistry, selections.map((model) => model.provider), signal);
+  if (config.sessions.inheritProviders && selections.length > 0) await inheritProviders(modelRuntime, ctx.modelRegistry, selections.map((model) => model.provider), signal);
   signal?.throwIfAborted();
-  for (const role of ["planner", "coder", "reviewer"] as const) {
-    if (!routedRoleModel(modelRuntime, role, config.models[role], config.retry.retryableErrorPatterns)) {
-      throw new Error(`Configured model not found: ${config.models[role].provider}/${config.models[role].model}. Host virtual routers cannot be copied; configure Conduct routing with physical targets.`);
+  for (const role of AGENT_ROLES) {
+    const selection = config.models[role];
+    if (isExternalRole(selection)) continue;
+    if (!routedRoleModel(modelRuntime, role, selection, config.retry.retryableErrorPatterns)) {
+      throw new Error(`Configured model not found: ${selection.provider}/${selection.model}. Host virtual routers cannot be copied; configure Conduct routing with physical targets.`);
     }
     roleMcpConfig(role, config);
   }

@@ -128,6 +128,7 @@ export function projectConfigPath(cwd: string): string {
  */
 export const PROJECT_CONFIG_CAPABILITIES = [
   "run the configured format, lint, and test commands",
+  "launch external role commands with your full privileges, outside Conduct's safe-bash policy",
   "start its configured MCP servers",
   "enable codemode for its sub-agents",
 ] as const;

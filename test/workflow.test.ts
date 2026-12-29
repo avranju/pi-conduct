@@ -9,10 +9,13 @@ import { ConductProgress } from "../src/ui.js";
 import { runConductWorkflow } from "../src/supervisor.js";
 import { loadResumeRun } from "../src/resume.js";
 import type { Exec } from "../src/git.js";
+import type { ConductConfig } from "../src/schemas.js";
+import { fileURLToPath } from "node:url";
 import { plan, compliance, review, servicesFor, tempDirectory, testConfig, testRuntime, toolCall } from "./helpers.js";
 
-async function fixture(interrupt: boolean) {
-  const cwd = tempDirectory(); const agentDir = tempDirectory(); const config = testConfig();
+async function fixture(interrupt: boolean, external = false) {
+  const cwd = tempDirectory(); const agentDir = tempDirectory(); const config: ConductConfig = testConfig();
+  if (external) config.models.coder = { command: [process.execPath, fileURLToPath(new URL("./fixtures/external-agent.mjs", import.meta.url)), "edit"] };
   const exec: Exec = async (command, args) => {
     const result = spawnSync(command, args, { cwd, encoding: "utf8" });
     return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false, truncated: false };
@@ -31,6 +34,7 @@ async function fixture(interrupt: boolean) {
   saveUserPrompt(dir, "Update work.txt"); saveConfig(dir, config);
   const provider = await testRuntime(agentDir, (_ctx, request) => {
     if (request === 1) return [toolCall("submit_plan", plan)];
+    if (external) return [toolCall("submit_review", review)];
     if (request === 2) return [toolCall("write", { path: "work.txt", content: "after" })];
     if (interrupt && request === 3) throw new Error("ECONNREFUSED");
     if (request === (interrupt ? 5 : 4)) return [toolCall("submit_review", review)];
@@ -55,6 +59,27 @@ describe("synthetic model-backed workflows", () => {
       assert.ok(fs.existsSync(path.join(f.dir.root, "final-summary.md")));
       const transcript = JSON.parse(fs.readFileSync(path.join(f.dir.root, "iteration-1", "coder-transcript.json"), "utf8"));
       assert.ok(transcript.some((message: { role: string; model?: string }) => message.role === "assistant" && message.model === "test"));
+    } finally { f.cleanup(); }
+  });
+
+  it("runs an external coder between model-backed planning and review", async () => {
+    const f = await fixture(false, true);
+    try {
+      const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services);
+      assert.equal(result.success, true);
+      assert.deepEqual(result.modifiedFiles, ["work.txt"]);
+      assert.equal(f.provider.requests, 2);
+      const usage = JSON.parse(fs.readFileSync(path.join(f.dir.root, "usage.json"), "utf8"));
+      assert.equal(usage.sessions.find((session: { role: string }) => session.role === "coder").usageUnknown, true);
+      assert.equal(usage.totals.total, 40);
+      const iteration = path.join(f.dir.root, "iteration-1");
+      const transcript = JSON.parse(fs.readFileSync(path.join(iteration, "coder-transcript.json"), "utf8"));
+      assert.equal(transcript.exitCode, 0);
+      assert.equal(transcript.backend, "external");
+      assert.match(transcript.stderr, /fixture stderr/);
+      const prompt = fs.readFileSync(path.join(iteration, "coder-prompt.md"), "utf8");
+      assert.match(prompt, /JSON object on stdout/);
+      assert.match(transcript.stdout, /Update work.txt/);
     } finally { f.cleanup(); }
   });
 

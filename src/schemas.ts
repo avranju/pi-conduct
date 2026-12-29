@@ -319,7 +319,8 @@ export interface CheckGroup {
 // --- Model Role Config ---
 
 export type ThinkingLevel = ModelThinkingLevel;
-export type AgentRole = "planner" | "coder" | "reviewer";
+export const AGENT_ROLES = ["planner", "coder", "reviewer"] as const;
+export type AgentRole = typeof AGENT_ROLES[number];
 
 export interface ModelSelection {
   provider: string;
@@ -334,6 +335,18 @@ export interface ModelConfig extends ModelSelection {
     /** Used only for transient provider failures, not quota/usage-limit/auth/schema failures. */
     fallback?: ModelSelection;
   };
+}
+
+export interface ExternalCommandConfig {
+  command: [string, ...string[]];
+  timeoutMs?: number;
+  env?: Record<string, string>;
+}
+
+export type RoleConfig = (ModelConfig & { command?: never }) | ExternalCommandConfig;
+
+export function isExternalRole(config: RoleConfig): config is ExternalCommandConfig {
+  return Object.hasOwn(config, "command");
 }
 
 export interface SessionConfig {
@@ -441,11 +454,7 @@ export const DEFAULT_LIVE_OUTPUT_KEYBINDING = process.platform === "darwin" ? "f
 // --- Extension Config ---
 
 export interface ConductConfig {
-  models: {
-    planner: ModelConfig;
-    coder: ModelConfig;
-    reviewer: ModelConfig;
-  };
+  models: Record<AgentRole, RoleConfig>;
   loop: LoopConfig;
   safety: SafetyConfig;
   retry: RetryConfig;

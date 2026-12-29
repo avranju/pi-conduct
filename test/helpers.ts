@@ -9,7 +9,7 @@ import {
   type Api,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { DEFAULT_CONFIG, type ConductConfig, type ImplementationPlan, type CoderCompliance, type ReviewResult } from "../src/schemas.js";
+import { DEFAULT_CONFIG, type ConductConfig, type AgentRole, type ModelConfig, type ImplementationPlan, type CoderCompliance, type ReviewResult } from "../src/schemas.js";
 import { RunUsageLedger } from "../src/usage.js";
 import type { WorkflowAgentServices } from "../src/runtime.js";
 
@@ -69,13 +69,13 @@ export async function testRuntime(agentDir: string, script: Script) {
   return { runtime, get requests() { return requests; } };
 }
 
-export function testConfig(): ConductConfig {
+export function testConfig(): ConductConfig & { models: Record<AgentRole, ModelConfig> } {
+  const selection = (): ModelConfig => ({ provider: "conduct-test", model: "test", thinkingLevel: "off" });
   const config = structuredClone(DEFAULT_CONFIG);
-  for (const role of ["planner", "coder", "reviewer"] as const) {
-    config.models[role] = { provider: "conduct-test", model: "test", thinkingLevel: "off" };
-  }
-  config.retry.enabled = false;
-  return config;
+  return {
+    ...config, retry: { ...config.retry, enabled: false },
+    models: { planner: selection(), coder: selection(), reviewer: selection() },
+  };
 }
 
 export function servicesFor(cwd: string, agentDir: string, config: ConductConfig, modelRuntime: ModelRuntime, root?: string): WorkflowAgentServices {

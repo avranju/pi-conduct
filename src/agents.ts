@@ -16,15 +16,18 @@ import type {
 } from "./schemas.js";
 import { getSessionMessages } from "./usage.js";
 import { createSafeBashTool } from "./safe-bash.js";
-import { createHandoff, HANDOFF_NAMES, type RoleOutputs } from "./handoffs.js";
+import { createHandoff, extractHandoff, HANDOFF_NAMES, stdoutHandoffPrompt, type RoleOutputs } from "./handoffs.js";
+import { runExternalCommand } from "./external.js";
+import { isExternalRole } from "./schemas.js";
 import {
   roleExtensions, routedRoleModel, selectRoleSettings, ROLE_TOOLS,
   type HostSettings, type WorkflowAgentServices,
 } from "./runtime.js";
-import { parseJson, isTransientModelError, retryDelayFor, sleep, SessionReportingError } from "./utils.js";
+import { isTransientModelError, retryDelayFor, sleep, SessionReportingError } from "./utils.js";
 
 export interface AgentProgressObserver {
   observeAgent(session: AgentSession): () => void;
+  observeExternal?(info: { role: AgentRole; executable: string }): void;
   onTransientRetry?(info: {
     role: string; nextAttempt: number; maxAttempts: number; delayMs: number; reason: string;
   }): void;
@@ -178,14 +181,27 @@ async function runRole<R extends AgentRole>(
   signal?: AbortSignal, progress?: AgentProgressObserver, services?: WorkflowAgentServices,
   label: string = role,
 ): Promise<RoleResult<R>> {
+  const backend = config.models[role];
+  if (isExternalRole(backend)) {
+    progress?.observeExternal?.({ role, executable: backend.command[0] });
+    const transcript = await runExternalCommand(backend, ctx.cwd, stdoutHandoffPrompt(role, prompt), signal);
+    services?.usage.recordExternal(role, label);
+    const parsed = extractHandoff(role, transcript.stdout);
+    const errors = transcript.failure ? [transcript.failure] : parsed.errors;
+    const stderrTail = transcript.stderr.trim().slice(-1_500);
+    return {
+      rawResponse: transcript.stdout, output: !transcript.failure && parsed.valid ? parsed.output : null,
+      valid: !transcript.failure && parsed.valid, interrupted: !!transcript.failure,
+      errors: errors.length ? [`External ${role}: ${errors.join("; ")}${stderrTail ? `\nStderr (tail): ${stderrTail}` : ""}`] : undefined,
+      transcript: JSON.stringify(transcript, null, 2),
+    };
+  }
   return withTransientRetry(role, async (attempt) => {
     signal?.throwIfAborted();
     const handoff = createHandoff(role);
     // Outer retries always follow a classified transient failure. If SDK retries never fired
     // (or exhausted), start this replacement session on the fallback and stay there.
-    const selection = attempt > 1 && config.models[role].routing?.fallback
-      ? config.models[role].routing!.fallback!
-      : config.models[role];
+    const selection = (attempt > 1 ? backend.routing?.fallback : undefined) ?? backend;
     const session = await createRoleSession(ctx.cwd, selection, ROLE_TOOLS[role], config.safety, {
       agentDir: services?.agentDir, modelRuntime: services?.modelRuntime, settings: services?.settings,
       role, config, signal, customTools: [handoff.tool], sessionManager: services?.createSessionManager?.(),
@@ -201,18 +217,16 @@ async function runRole<R extends AgentRole>(
         : "";
       await session.prompt(`${prompt}${recovery}\n\nHandoff protocol: submit the finished result with ${HANDOFF_NAMES[role]}. Call it ALONE after all other tools finish. Do not use prose or a fenced JSON block as the handoff.`);
       let text = session.getLastAssistantText() ?? "";
-      let output = handoff.value ?? parseJson<RoleOutputs[R]>(text);
-      let validation = output ? handoff.validate(output) : { valid: false, errors: ["No structured handoff was submitted"] };
+      let validation = extractHandoff(role, text, handoff.value);
       for (let repair = 0; repair < 2 && !validation.valid && !signal?.aborted && !session.state.errorMessage; repair++) {
         await session.prompt(`Correct the handoff without repeating completed file changes. Errors:\n${validation.errors.join("\n")}\nCall ${HANDOFF_NAMES[role]} ALONE with the corrected result.`);
         text = session.getLastAssistantText() ?? "";
-        output = handoff.value ?? parseJson<RoleOutputs[R]>(text);
-        validation = output ? handoff.validate(output) : { valid: false, errors: ["No structured handoff was submitted"] };
+        validation = extractHandoff(role, text, handoff.value);
       }
       const error = session.state.errorMessage;
       return {
         rawResponse: handoff.value ? JSON.stringify(handoff.value, null, 2) : text,
-        output: error || signal?.aborted ? null : output,
+        output: error || signal?.aborted ? null : validation.output,
         valid: !error && !signal?.aborted && validation.valid,
         errors: error ? [`${role} agent error: ${error}`] : signal?.aborted ? ["Workflow cancelled"] : validation.valid ? undefined : validation.errors,
         interrupted: !!error || signal?.aborted,
