@@ -9,7 +9,7 @@ import { tempDirectory } from "./helpers.js";
 
 it("compares the actual successive worktrees, including untracked files and reversions, without touching the index", async () => {
   const cwd = tempDirectory();
-  const root = path.join(cwd, "run with spaces");
+  const root = path.join(cwd, ".pi", "run with spaces");
   const exec: Exec = async (command, args) => {
     const result = spawnSync(command, args, { cwd, encoding: "utf8" });
     return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false, truncated: false };
@@ -31,8 +31,8 @@ it("compares the actual successive worktrees, including untracked files and reve
     write("constant.txt", "unchanged since review 1\n");
     write("untracked space.txt", "untracked old\n");
     await git("add", "restore.txt");
-    fs.mkdirSync(root);
-    write("run with spaces/prompt.md", "not workspace content\n");
+    fs.mkdirSync(root, { recursive: true });
+    write(".pi/run with spaces/prompt.md", "not workspace content\n");
     const index = fs.readFileSync(path.join(cwd, ".git/index"));
     const first = await collectReviewDiff(exec, root, "original full patch");
     assert.equal(first.kind, "base");
@@ -40,7 +40,8 @@ it("compares the actual successive worktrees, including untracked files and reve
     assert.ok(first.tree, first.note);
     write("restore.txt", "base\n");
     write("untracked space.txt", "untracked new\n");
-    write("run with spaces/prompt.md", "still not workspace content\n");
+    fs.appendFileSync(path.join(cwd, ".git/info/exclude"), "\n.pi/\n");
+    write(".pi/run with spaces/prompt.md", "still not workspace content\n");
     const second = await collectReviewDiff(exec, root, "wrong patch", first.tree);
     assert.equal(second.kind, "incremental", second.note);
     assert.match(second.text, /-first\n\+base/);
