@@ -23,7 +23,7 @@ User prompt
 
 ## Installation
 
-Requires **Pi 1.8.0 or newer** and **Node.js 22.19.0 or newer**. Pi libraries and
+Requires **Pi 1.12.0 or newer** and **Node.js 22.19.0 or newer**. Pi libraries and
 TypeBox are host-provided peer dependencies, not bundled runtime copies.
 
 Install as a Pi package (local path, npm, or git):
@@ -685,7 +685,7 @@ npm run check
 npm test
 ```
 
-Development dependencies pin Pi 1.8.0. CI checks Node 22/24 with the pinned SDK
+Development dependencies pin Pi 1.12.0. CI checks Node 22/24 with the pinned SDK
 and the latest published SDK. Tests exercise actual isolated SDK sessions with a
 synthetic streaming provider, real edits/checks and workflow resume, a local
 stdio MCP server, codemode guardrails, structured handoffs, routing, durable
