@@ -10,6 +10,7 @@ import {
   type CoderCompliance,
   type ReviewResult,
 } from "./schemas.js";
+import { parseJson } from "./utils.js";
 import {
   validateRoleOutput,
   type ValidationResult,
@@ -32,6 +33,18 @@ const SCHEMAS = {
   coder: CODER_COMPLIANCE_JSON_SCHEMA,
   reviewer: REVIEW_RESULT_JSON_SCHEMA,
 };
+export function stdoutHandoffPrompt(role: AgentRole, prompt: string): string {
+  return `${prompt}\n\nHandoff protocol: after completing all work, print the finished result as a single JSON object on stdout. Send diagnostics to stderr. Do not call a Conduct handoff tool. Follow this JSON Schema:\n${JSON.stringify(SCHEMAS[role], null, 2)}`;
+}
+
+export function extractHandoff<R extends AgentRole>(role: R, text: string, submitted?: RoleOutputs[R]) {
+  const output = submitted ?? parseJson<RoleOutputs[R]>(text);
+  const validation = output
+    ? validateRoleOutput(role, output)
+    : { valid: false, errors: ["No structured handoff was submitted"] };
+  return { output, ...validation };
+}
+
 /** One handoff channel per role session. It is intentionally unreachable from codemode. */
 export function createHandoff<R extends AgentRole>(role: R) {
   const { $schema: _draft, ...jsonSchema } = SCHEMAS[role];

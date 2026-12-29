@@ -24,7 +24,7 @@ export function buildPlannerPrompt(
     `---`,
     ``,
     repoContext ? `Repository context:\n${repoContext}\n` : "",
-    `Produce a structured ImplementationPlan using the submit_plan tool. Its parameter schema defines the required handoff.`,
+    `Produce a structured ImplementationPlan using the handoff protocol below.`,
     ``,
     `The plan must be specific enough that a smaller coding model can implement it without re-designing the solution.`,
     ``,
@@ -41,7 +41,7 @@ export function buildPlannerPrompt(
     ``,
     `Do not include vague instructions like "update as needed". Be concrete.`,
     ``,
-    `Call submit_plan ALONE, only after all repository inspection tools have finished. A valid submission ends your run.`,
+    `Submit the plan only after all repository inspection tools have finished.`,
   ].join("\n");
 }
 
@@ -109,7 +109,7 @@ export function buildCoderPrompt(
 
   parts.push(
     ``,
-    `The submit_compliance tool defines the required CoderCompliance handoff schema.`,
+    `Use the handoff protocol below to submit a CoderCompliance report.`,
     ``,
     `Rules:`,
     `- Modify only files needed for the task.`,
@@ -118,9 +118,9 @@ export function buildCoderPrompt(
     `- Add or update tests when the plan calls for it.`,
     `- Do not perform destructive shell actions.`,
     `- Do not install packages unless explicitly allowed by config.`,
-    `- At the end, submit a concise summary and the complete CoderCompliance report with submit_compliance.`,
+    `- At the end, submit a concise summary and the complete CoderCompliance report.`,
     ``,
-    `Call submit_compliance ALONE, only after all edits and other tools have finished. A valid submission ends your run.`,
+    `Submit the report only after all edits and other tools have finished.`,
   );
 
   return parts.join("\n");
@@ -194,7 +194,7 @@ export function buildReviewerPrompt(
     ``,
     notes ? `Supervisor notes:\n---\n${notes}\n---\n` : "",
     ``,
-    `Submit a structured ReviewResult using submit_review. Its parameter schema defines the required handoff.`,
+    `Submit a structured ReviewResult using the handoff protocol below.`,
     ``,
     `Rules:`,
     `- Be specific.`,
@@ -205,7 +205,7 @@ export function buildReviewerPrompt(
     `- If needs_changes, include actionable expectedFix values.`,
     `- If blocked, explain exactly what user decision or missing dependency is required.`,
     ``,
-    `Call submit_review ALONE, only after all inspection tools have finished. A valid submission ends your run.`,
+    `Submit the review only after all inspection tools have finished.`,
   ].join("\n");
 }
 

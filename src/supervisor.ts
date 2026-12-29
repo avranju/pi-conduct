@@ -9,7 +9,8 @@ import type {
   RunStage,
   ResumeAction,
 } from "./schemas.js";
-import { emptyRunState } from "./schemas.js";
+import { emptyRunState, isExternalRole, type AgentRole } from "./schemas.js";
+import { stdoutHandoffPrompt } from "./handoffs.js";
 import type { RunDirectory } from "./artifacts.js";
 import { ConductProgress, notify } from "./ui.js";
 import { getLiveOutputKeybindings } from "./keybindings.js";
@@ -122,6 +123,12 @@ export async function runConductWorkflow(
   };
 
   const artifactPath = runDir?.root ?? "";
+  const modelDetails = (role: AgentRole) => {
+    const backend = config.models[role];
+    return isExternalRole(backend) ? undefined : backend;
+  };
+  const artifactPrompt = (role: AgentRole, prompt: string) =>
+    isExternalRole(config.models[role]) ? stdoutHandoffPrompt(role, prompt) : prompt;
 
   if (!resume) await initializeRunIdentity(state, runDir, exec);
   if (runDir) saveState(runDir, state);
@@ -170,9 +177,9 @@ export async function runConductWorkflow(
   let plan: ImplementationPlan | undefined = resume?.plan;
   if (!plan || state.resumeAction === "planning") {
     updateState("planning", "planning", { iteration: 0 });
-    progress.startStep("Planning", "Starting planner sub-agent…", config.models.planner);
+    progress.startStep("Planning", "Starting planner sub-agent…", modelDetails("planner"));
     const plannerPrompt = buildPlannerPrompt(userPrompt, repoContext);
-    if (runDir) savePlannerPrompt(runDir, plannerPrompt);
+    if (runDir) savePlannerPrompt(runDir, artifactPrompt("planner", plannerPrompt));
     const plannerResult: PlannerResult = await runPlanner(
       plannerPrompt, config, ctx, signal, progress, services,
     );
@@ -256,7 +263,7 @@ export async function runConductWorkflow(
           ? `Implementation ${iteration}/${config.loop.maxIterations}`
           : `Fixing review feedback ${iteration}/${config.loop.maxIterations}`,
         "Starting coder sub-agent…",
-        config.models.coder,
+        modelDetails("coder"),
       );
       const previousFeedback = lastReview
         ? lastReview.findings.map((f) => `[${f.severity}] ${f.issue} → ${f.expectedFix}`).join("\n")
@@ -271,7 +278,7 @@ export async function runConductWorkflow(
       const coderIterationDir = runDir
         ? getIterationAttemptDir(runDir, iteration, state.attempt)
         : undefined;
-      if (coderIterationDir) saveCoderPrompt(coderIterationDir, coderPrompt);
+      if (coderIterationDir) saveCoderPrompt(coderIterationDir, artifactPrompt("coder", coderPrompt));
       updateState(coderStage, "coder", { iteration, inFlightRole: "coder" });
       coderResult = await runCoder(coderPrompt, config, ctx, signal, progress, services, `iteration ${iteration} coder`);
       lastCoderCompliance = coderResult.compliance;
@@ -365,7 +372,7 @@ export async function runConductWorkflow(
     progress.startStep(
       `Review ${iteration}/${config.loop.maxIterations}`,
       "Starting reviewer sub-agent…",
-      config.models.reviewer,
+      modelDetails("reviewer"),
     );
 
     // §16.3: flag when the coder made no progress so the reviewer can judge
@@ -416,7 +423,7 @@ export async function runConductWorkflow(
     const reviewerIterationDir = runDir
       ? getIterationAttemptDir(runDir, iteration, state.attempt)
       : undefined;
-    if (reviewerIterationDir) saveReviewerPrompt(reviewerIterationDir, reviewerPrompt);
+    if (reviewerIterationDir) saveReviewerPrompt(reviewerIterationDir, artifactPrompt("reviewer", reviewerPrompt));
     const reviewerResult: ReviewerResult = await runReviewer(
       reviewerPrompt,
       config,

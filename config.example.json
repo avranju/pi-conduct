@@ -6,9 +6,9 @@
       "thinkingLevel": "high"
     },
     "coder": {
-      "provider": "openai",
-      "model": "gpt-4o",
-      "thinkingLevel": "off"
+      "command": ["some-agent-cli", "-p", "{prompt}", "--model", "some-model"],
+      "timeoutMs": 3600000,
+      "env": { "EXAMPLE": "value" }
     },
     "reviewer": {
       "provider": "openai",

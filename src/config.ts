@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ConductConfig } from "./schemas.js";
-import { DEFAULT_CONFIG, DEFAULT_LIVE_OUTPUT_KEYBINDING } from "./schemas.js";
+import type { ConductConfig, RoleConfig } from "./schemas.js";
+import { AGENT_ROLES, DEFAULT_CONFIG, DEFAULT_LIVE_OUTPUT_KEYBINDING, isExternalRole } from "./schemas.js";
 import { normalizeKeybindingList } from "./keybindings.js";
 import { projectConfigPath, userConfigPath } from "./consent.js";
 
@@ -97,9 +97,9 @@ export function loadConfig(
 export function mergeConfig(base: ConductConfig, override: Partial<ConductConfig>): ConductConfig {
   return {
     models: {
-      planner: mergeModel(base.models.planner, override.models?.planner),
-      coder: mergeModel(base.models.coder, override.models?.coder),
-      reviewer: mergeModel(base.models.reviewer, override.models?.reviewer),
+      planner: mergeRole(base.models.planner, override.models?.planner),
+      coder: mergeRole(base.models.coder, override.models?.coder),
+      reviewer: mergeRole(base.models.reviewer, override.models?.reviewer),
     },
     loop: { ...base.loop, ...(override.loop ?? {}) },
     safety: { ...base.safety, ...(override.safety ?? {}) },
@@ -137,28 +137,20 @@ export function mergeConfig(base: ConductConfig, override: Partial<ConductConfig
 export function validateConfig(config: ConductConfig): string[] {
   const warnings: string[] = [];
 
-  // §4.2.1: Missing role model config
-  if (!config.models.planner.provider || !config.models.planner.model) {
-    warnings.push("WARNING: Missing planner model config (provider/model)");
-  }
-  if (!config.models.coder.provider || !config.models.coder.model) {
-    warnings.push("WARNING: Missing coder model config (provider/model)");
-  }
-  if (!config.models.reviewer.provider || !config.models.reviewer.model) {
-    warnings.push("WARNING: Missing reviewer model config (provider/model)");
-  }
-
-  for (const role of ["planner", "coder", "reviewer"] as const) {
+  warnings.push(...roleConfigErrors(config));
+  for (const role of AGENT_ROLES) {
     const model = config.models[role];
-    if (!THINKING_LEVELS.has(model.thinkingLevel)) {
-      warnings.push(`WARNING: Invalid ${role} thinking level, using medium`);
-      model.thinkingLevel = "medium";
-    }
-    for (const target of ["continuation", "fallback"] as const) {
-      const selection = model.routing?.[target];
-      if (selection && (!selection.provider || !selection.model || !THINKING_LEVELS.has(selection.thinkingLevel))) {
-        warnings.push(`WARNING: Invalid ${role} routing.${target}, disabling it`);
-        delete model.routing![target];
+    if (model && !isExternalRole(model) && typeof model === "object") {
+      if (!THINKING_LEVELS.has(model.thinkingLevel)) {
+        warnings.push(`WARNING: Invalid ${role} thinking level, using medium`);
+        model.thinkingLevel = "medium";
+      }
+      for (const target of ["continuation", "fallback"] as const) {
+        const selection = model.routing?.[target];
+        if (selection && (!selection.provider || !selection.model || !THINKING_LEVELS.has(selection.thinkingLevel))) {
+          warnings.push(`WARNING: Invalid ${role} routing.${target}, disabling it`);
+          delete model.routing![target];
+        }
       }
     }
     const allowed = config.capabilities.mcp.tools[role];
@@ -267,14 +259,49 @@ export function validateConfig(config: ConductConfig): string[] {
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-function mergeModel(base: ConductConfig["models"]["planner"], override?: ConductConfig["models"]["planner"]): ConductConfig["models"]["planner"] {
+function mergeRole(base: RoleConfig, override?: RoleConfig): RoleConfig {
+  if (override === undefined) return base;
+  // An explicit backend switch replaces the role. Never inherit a model into an argv config.
+  if (!override || typeof override !== "object" || Array.isArray(override) ||
+      Object.keys(override).length === 0 || isExternalRole(override)) return override;
+  if (!base || typeof base !== "object" || isExternalRole(base)) return override;
   return {
-    ...base,
-    ...override,
-    routing: override?.routing === undefined
-      ? base.routing
-      : { ...base.routing, ...override.routing },
+    ...base, ...override,
+    routing: override.routing === undefined ? base.routing : { ...base.routing, ...override.routing },
   };
+}
+
+export function roleConfigErrors(config: ConductConfig): string[] {
+  const errors: string[] = [];
+  for (const role of AGENT_ROLES) {
+    const value: unknown = config.models[role];
+    const error = roleBackendError(value);
+    if (error) errors.push(`Invalid models.${role}: ${error}`);
+  }
+  return errors;
+}
+
+function roleBackendError(value: unknown): string | undefined {
+  const exactlyOne = "configure exactly one backend: provider/model or command";
+  if (!value || typeof value !== "object" || Array.isArray(value)) return exactlyOne;
+  const { provider, model, command, timeoutMs, env } = value as Record<string, unknown>;
+  if (!Object.hasOwn(value, "command")) {
+    if (env !== undefined || timeoutMs !== undefined || typeof provider !== "string" || !provider.trim() ||
+        typeof model !== "string" || !model.trim()) return exactlyOne;
+    return;
+  }
+  if (["provider", "model", "thinkingLevel", "routing"].some((key) => Object.hasOwn(value, key))) return exactlyOne;
+  if (!Array.isArray(command) || typeof command[0] !== "string" || !command[0].trim() ||
+      command[0].includes("{prompt}") || command.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+    return "command must be a nonempty argv array of strings with a literal executable as argv[0]";
+  }
+  if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)) {
+    return "timeoutMs must be a positive integer no greater than 2147483647";
+  }
+  if (env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) ||
+      Object.entries(env).some(([key, val]) => !key || /[=\0]/.test(key) || typeof val !== "string" || val.includes("\0")))) {
+    return "env must contain valid environment names and string values";
+  }
 }
 
 export { DEFAULT_CONFIG };
