@@ -111,5 +111,5 @@ export function createHandoff<R extends AgentRole>(role: R) {
       theme.fg(result.details?.accepted ? "success" : "error", result.details?.accepted ? "✓ Handoff accepted" : "Handoff rejected; correcting output…"), 0, 0,
     ),
   };
-  return { tool: defineTool(tool), validate, get value() { return value; } };
+  return { tool: defineTool(tool), validate, clear() { value = undefined; }, get value() { return value; } };
 }

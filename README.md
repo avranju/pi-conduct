@@ -121,6 +121,14 @@ in-flight coder are retained and reconciled by the restarted coder, provided
 `HEAD` has not changed; changes while any non-writing or pending stage was
 active are still rejected.
 
+### Pause at a review boundary
+
+While Conduct is working, press `Ctrl+Alt+P` to request a pause (press it again to cancel the request). Conduct waits for the next valid review; it doesn't interrupt a coder or start the next fix while you're deciding. The pause shows the review with numbered findings. Type freeform instructions and press Enter to talk to the reviewer. For example: “Fix findings 2 and 5, file the others in our tracker, and defer those until later.”
+
+The SDK reviewer uses its normal tool allowlist and safe-bash settings. An external reviewer uses the same configured CLI for each discussion turn and for finalization, with the current report and prior conversation included in the prompt; its own tool policy still applies. It may use an installed tracker CLI when you ask, but Conduct doesn't parse dispositions, file issues itself, or grant more shell access. The reviewer reports tool failures in the conversation. It owns the updated report; deferred findings are kept separate from actionable feedback and remain visible to later reviewers.
+
+Press **Ctrl+R** to have the reviewer finalize the report and continue. Saying “resume” in conversation doesn't do it. You can ask to stop and accept the current implementation; an approved updated report ends the workflow if required checks pass. **Esc** before sending any instructions dismisses the pause unchanged. After sending instructions, **Esc** saves and leaves the run paused instead. **Ctrl+D** saves and leaves even before you speak. Quitting Pi while paused also preserves the review and conversation in `iteration-N/pause.json`; `/conduct resume <run-id>` reopens the pause without repeating checks or the review. Interrupted instructions are not automatically replayed (they may already have had side effects).
+
 When the workflow ends, Conduct persists a rendered **result card** in the parent
 session and removes the live widget. The card survives session reopening and
 contains the outcome, modified files, checks, review, artifacts, resume command,
@@ -388,7 +396,7 @@ The progress widget shows the executable and elapsed time, not live token output
 
 The first review gets the diff vs base and the plan inline (with size caps). Later reviews get the diff against the workspace the previous reviewer saw, plus the diff stat vs base. Conduct stores comparison trees under `review-objects/` in the run directory using a temporary Git index; it never stages changes in your index. This baseline is kept even with `artifacts.keepDiffs: false` and works across resume. If a baseline is unavailable, Conduct falls back to the diff vs base.
 
-Later coder and reviewer prompts include the plan's goal and acceptance criteria and point to `plan.json` for details. Long task text is excerpted with a link to `user-prompt.md`. `loop.reviewHistoryWindow` controls the number of recent reports shown in detail (1–5, default 3). Up to 32 older reviews get one-line status and severity counts; the rest are left in their artifacts. If a later reviewer explicitly verifies a fix in `resolvedFindings`, Conduct omits that finding from the earlier inline reports, without changing the saved reports. The role prompt files record what Conduct sent; repair and model retry prompts have their own files.
+Later coder and reviewer prompts include the plan's goal and acceptance criteria and point to `plan.json` for details. Long task text is excerpted with a link to `user-prompt.md`. `loop.reviewHistoryWindow` controls the number of recent reports shown in detail (1–5, default 3). Up to 32 older reviews get one-line status and severity counts; the rest are left in their artifacts. If a later reviewer explicitly verifies a fix in `resolvedFindings`, Conduct omits that finding from the earlier inline reports, without changing the saved reports. The role prompt files record what Conduct sent; repair and model retry prompts have their own files. The latest human-deferred register is carried separately from the history window; if it is too large to inline, the prompt points to the full register in the previous report.
 
 ### Provider integration and optional model routing
 

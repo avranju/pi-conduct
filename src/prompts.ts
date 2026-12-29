@@ -3,6 +3,7 @@ import {
   type CoderCompliance,
   type ReviewResult,
   type CheckResult,
+  type DeferredFinding,
 } from "./schemas.js";
 import { countFindings } from "./utils.js";
 
@@ -10,6 +11,8 @@ export interface PromptArtifacts {
   taskPath?: string;
   planPath?: string;
   runPath?: string;
+  previousReviewPath?: string;
+  deferredFindings?: DeferredFinding[];
 }
 
 // ============================================================================
@@ -95,7 +98,7 @@ export function buildCoderPrompt(
 
   if (previousReviewerFeedback) {
     parts.push(
-      `Previous reviewer feedback:`,
+      `Previous reviewer feedback:${artifacts.previousReviewPath ? ` Full report at ${artifacts.previousReviewPath}.` : ""}`,
       `---`,
       truncate(previousReviewerFeedback, 8_000),
       `---`,
@@ -103,6 +106,8 @@ export function buildCoderPrompt(
   } else {
     parts.push(`Previous reviewer feedback: (none - first iteration)`);
   }
+
+  if (artifacts.deferredFindings?.length) parts.push(formatDeferredFindings(artifacts.deferredFindings, artifacts.previousReviewPath));
 
   if (checkOutput) {
     parts.push(
@@ -193,6 +198,7 @@ export function buildReviewerPrompt(
     `---`,
     reviewHistoryText,
     `---`,
+    formatDeferredFindings(context.deferredFindings ?? [], context.previousReviewPath),
     ``,
     notes ? `Supervisor notes:\n---\n${truncate(notes, 2_000)}\n---\n` : "",
     ``,
@@ -203,6 +209,7 @@ export function buildReviewerPrompt(
     `- Distinguish blocking issues from minor polish.`,
     `- Do not ask for unnecessary changes.`,
     `- Include verified fixes in resolvedFindings as exact issue strings from earlier reports. Do not mark a finding resolved just because it was not checked this time. A regression must be reported as a new finding.`,
+    `- Carry human-deferred findings as context only. Do not reopen them as active findings or change the disposition register in an ordinary review.`,
     `- Do not approve if configured required checks are failing, unless the failures are clearly unrelated and explain why.`,
     `- If approved, include approvalRationale.`,
     `- If needs_changes, include actionable expectedFix values.`,
@@ -267,7 +274,7 @@ function formatReviewHistory(history: ReviewResult[], window = 3, runPath?: stri
   for (let i = history.length - 1; i >= firstRecent; i--) {
     const review = history[i]!;
     const findings = review.findings.filter((finding) => !resolved.has(finding.issue));
-    recent.push(`--- Review ${i + 1} ---\n${truncate(JSON.stringify({ ...review, findings, resolvedFindings: undefined }, null, 2), 4_000)}`);
+    recent.push(`--- Review ${i + 1} ---\n${truncate(JSON.stringify({ ...review, findings, resolvedFindings: undefined, deferredFindings: undefined }, null, 2), 4_000)}`);
     for (const issue of review.resolvedFindings ?? []) resolved.add(issue);
   }
   const digests = history.slice(firstDigest, firstRecent).map((review, i) => {
@@ -280,6 +287,14 @@ function formatReviewHistory(history: ReviewResult[], window = 3, runPath?: stri
     ...digests,
     ...recent.reverse(),
   ].join("\n");
+}
+
+function formatDeferredFindings(findings: DeferredFinding[], previousReviewPath?: string): string {
+  if (!findings.length) return "";
+  const record = JSON.stringify(findings, null, 2);
+  const reference = record.length > 6_000 && previousReviewPath
+    ? ` Read the full deferred register at ${previousReviewPath}.` : "";
+  return `Human-deferred findings (not work items; honor these dispositions semantically and do not reopen or fix them):${reference}\n${previousReviewPath ? truncate(record, 6_000) : record}\n`;
 }
 
 function formatCheckOutputs(checks: CheckResult[], checkArtifactDir?: string): string {

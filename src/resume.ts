@@ -10,6 +10,7 @@ import type {
 } from "./schemas.js";
 import { DEFAULT_CONFIG } from "./schemas.js";
 import { mergeConfig, validateConfig } from "./config.js";
+import { loadPausedReview, type PausedReview } from "./pause.js";
 import {
   findLatestIterationFile,
   getActiveRunPid,
@@ -30,6 +31,7 @@ export interface ResumeWorkflowData {
   reviewHistory: ReviewResult[];
   lastChecks: CheckGroup[];
   lastCoderCompliance: CoderCompliance | null;
+  pausedReview?: PausedReview;
 }
 
 export interface LoadedResumeRun {
@@ -61,18 +63,19 @@ export async function loadResumeRun(
   }
 
   const state = readJson<RunState>(dir.statePath);
-  const resumeActions = ["planning", "coder", "checks", "reviewer"];
+  const resumeActions = ["planning", "coder", "checks", "reviewer", "reviewBoundary"];
   const runStages = [
     "planning",
     "validatingPlan",
     "implementing",
     "runningChecks",
     "reviewing",
+    "paused",
     "fixing",
   ];
   if (
     state.version !== 1 ||
-    !["running", "interrupted", "completed", "failed", "needsUserIntervention"].includes(state.status) ||
+    !["running", "paused", "interrupted", "completed", "failed", "needsUserIntervention"].includes(state.status) ||
     !runStages.includes(state.stage) ||
     !resumeActions.includes(state.resumeAction) ||
     !Number.isInteger(state.iteration) ||
@@ -83,9 +86,11 @@ export async function loadResumeRun(
   ) {
     throw new Error("Run predates resumable state format and cannot be resumed safely");
   }
-  const abandoned = state.status === "running" && !getActiveRunPid(dir);
-  if (state.status !== "interrupted" && !abandoned) {
-    throw new Error(`Run status is ${state.status}; only interrupted runs can be resumed`);
+  const activePid = getActiveRunPid(dir);
+  const abandoned = state.status === "running" && !activePid;
+  const paused = state.status === "paused" && !activePid && state.resumeAction === "reviewBoundary";
+  if (state.status !== "interrupted" && !abandoned && !paused) {
+    throw new Error(`Run status is ${state.status}; only interrupted or inactive paused runs can be resumed`);
   }
   if (state.repoRoot && path.resolve(state.repoRoot) !== path.resolve(repoRoot)) {
     throw new Error(`Run belongs to a different repository: ${state.repoRoot}`);
@@ -163,7 +168,7 @@ export async function loadResumeRun(
       lastCoderCompliance = compliance;
     }
   }
-  if ((state.resumeAction === "checks" || state.resumeAction === "reviewer") && !lastCoderCompliance) {
+  if ((state.resumeAction === "checks" || state.resumeAction === "reviewer" || state.resumeAction === "reviewBoundary") && !lastCoderCompliance) {
     throw new Error("Run is missing the coder checkpoint required for resume");
   }
   const savedConfig = readJson<ConductConfig>(dir.configPath);
@@ -172,7 +177,7 @@ export async function loadResumeRun(
   // any newly introduced fields.
   const config = mergeConfig(structuredClone(DEFAULT_CONFIG), savedConfig);
   validateConfig(config);
-  if (state.resumeAction === "reviewer" && lastChecks.length === 0) {
+  if ((state.resumeAction === "reviewer" || state.resumeAction === "reviewBoundary") && lastChecks.length === 0) {
     const hasConfiguredChecks = [
       ...config.commands.format,
       ...config.commands.lint,
@@ -180,6 +185,8 @@ export async function loadResumeRun(
     ].length > 0;
     if (hasConfiguredChecks) throw new Error("Run is missing the check checkpoint required for resume");
   }
+
+  const pausedReview = state.resumeAction === "reviewBoundary" ? loadPausedReview(dir, state.iteration) : undefined;
 
   if (abandoned || workspaceWasForced) {
     state.status = "interrupted";
@@ -198,7 +205,7 @@ export async function loadResumeRun(
     dir,
     userPrompt: readText(dir.userPromptPath),
     config,
-    resume: { state, plan, reviewHistory, lastChecks, lastCoderCompliance },
+    resume: { state, plan, reviewHistory, lastChecks, lastCoderCompliance, pausedReview },
   };
 }
 

@@ -248,6 +248,12 @@ export interface ReviewFinding {
 
 export type ReviewStatus = "approved" | "needs_changes" | "blocked";
 
+export interface DeferredFinding {
+  issue: string;
+  reason: string;
+  reference?: string;
+}
+
 export interface ReviewResult {
   status: ReviewStatus;
   summary: string;
@@ -257,6 +263,8 @@ export interface ReviewResult {
   approvalRationale?: string;
   /** Exact prior `issue` text, only for findings the reviewer verified as fixed. */
   resolvedFindings?: string[];
+  /** Human dispositions, not work items. Ordinary reviewer runs do not change this register. */
+  deferredFindings?: DeferredFinding[];
 }
 
 /** Runtime JSON Schema supplied to the reviewer for its structured handoff. */
@@ -294,6 +302,13 @@ export const REVIEW_RESULT_JSON_SCHEMA = {
     riskNotes: { type: "array", items: { type: "string" } },
     approvalRationale: { type: "string" },
     resolvedFindings: { type: "array", items: { type: "string" } },
+    deferredFindings: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["issue", "reason"],
+        properties: { issue: { type: "string" }, reason: { type: "string" }, reference: { type: "string" } },
+      },
+    },
   },
 } as const;
 
@@ -546,16 +561,18 @@ export type RunStage =
   | "implementing"
   | "runningChecks"
   | "reviewing"
+  | "paused"
   | "fixing";
 
 export type RunStatus =
   | "running"
+  | "paused"
   | "interrupted"
   | "completed"
   | "failed"
   | "needsUserIntervention";
 
-export type ResumeAction = "planning" | "coder" | "checks" | "reviewer";
+export type ResumeAction = "planning" | "coder" | "checks" | "reviewer" | "reviewBoundary";
 
 export interface RunState {
   version: 1;

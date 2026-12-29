@@ -9,11 +9,12 @@ import { ConductProgress } from "../src/ui.js";
 import { runConductWorkflow } from "../src/supervisor.js";
 import { loadResumeRun } from "../src/resume.js";
 import type { Exec } from "../src/git.js";
-import type { ConductConfig } from "../src/schemas.js";
 import { fileURLToPath } from "node:url";
+import { ReviewPauseControl } from "../src/pause.js";
+import type { ConductConfig, ReviewFinding, ReviewResult } from "../src/schemas.js";
 import { plan, compliance, review, servicesFor, tempDirectory, testConfig, testRuntime, toolCall } from "./helpers.js";
 
-async function fixture(interrupt: boolean, external = false) {
+async function fixture(interrupt: boolean, script?: Parameters<typeof testRuntime>[1], external = false) {
   const cwd = tempDirectory(); const agentDir = tempDirectory(); const config: ConductConfig = testConfig();
   if (external) config.models.coder = { command: [process.execPath, fileURLToPath(new URL("./fixtures/external-agent.mjs", import.meta.url)), "edit"] };
   const exec: Exec = async (command, args) => {
@@ -32,14 +33,14 @@ async function fixture(interrupt: boolean, external = false) {
   const root = path.join(cwd, config.artifacts.root);
   const { dir } = createRunDirectory(root, "synthetic-run");
   saveUserPrompt(dir, "Update work.txt"); saveConfig(dir, config);
-  const provider = await testRuntime(agentDir, (_ctx, request) => {
+  const provider = await testRuntime(agentDir, script ?? ((_ctx, request) => {
     if (request === 1) return [toolCall("submit_plan", plan)];
     if (external) return [toolCall("submit_review", review)];
     if (request === 2) return [toolCall("write", { path: "work.txt", content: "after" })];
     if (interrupt && request === 3) throw new Error("ECONNREFUSED");
     if (request === (interrupt ? 5 : 4)) return [toolCall("submit_review", review)];
     return [toolCall("submit_compliance", compliance)];
-  });
+  }));
   const progress = new ConductProgress(ctx, ["f12"]);
   const services = servicesFor(cwd, agentDir, config, provider.runtime, dir.root);
   return { cwd, agentDir, config, exec, ctx, dir, root, provider, services, progress,
@@ -67,7 +68,7 @@ describe("synthetic model-backed workflows", () => {
   });
 
   it("runs an external coder between model-backed planning and review", async () => {
-    const f = await fixture(false, true);
+    const f = await fixture(false, undefined, true);
     try {
       const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services);
       assert.equal(result.success, true);
@@ -84,6 +85,105 @@ describe("synthetic model-backed workflows", () => {
       const prompt = fs.readFileSync(path.join(iteration, "coder-prompt.md"), "utf8");
       assert.match(prompt, /JSON object on stdout/);
       assert.match(transcript.stdout, /Update work.txt/);
+    } finally { f.cleanup(); }
+  });
+
+  it("pauses after review, saves the dialogue, and resumes with the updated report without repeating roles", async () => {
+    const finding = (issue: string): ReviewFinding => ({ issue, severity: "important", expectedFix: "Change the implementation", rationale: "Review context" });
+    const draft: ReviewResult = { ...review, status: "needs_changes", findings: [finding("Open item"), finding("Defer this item")] };
+    const dispositions = [{ issue: "Defer this item", reason: "Outside task", reference: "TRACKER-5" }];
+    const controller = new AbortController();
+    let lastText = "";
+    const pause = new ReviewPauseControl(async (dialog) => {
+      assert.equal(f.provider.requests, 4);
+      assert.deepEqual(dialog.data.report.findings, draft.findings);
+      assert.equal(JSON.parse(fs.readFileSync(f.dir.statePath, "utf8")).status, "paused");
+      await dialog.send("Please file the second finding and defer it; we can discuss resume later.");
+      assert.equal(dialog.data.turns[0]?.reply, "Filed TRACKER-5.");
+      assert.equal(dialog.data.decision, undefined);
+      controller.abort();
+    });
+    const f = await fixture(false, (context, request) => {
+      const user = context.messages.findLast((m) => m.role === "user");
+      lastText = typeof user?.content === "string" ? user.content : user?.content.map((c) => c.type === "text" ? c.text : "").join("") ?? "";
+      switch (request) {
+        case 1: return [toolCall("submit_plan", plan)];
+        case 2: return [toolCall("write", { path: "work.txt", content: "after" })];
+        case 3: { pause.toggle(); return [toolCall("submit_compliance", compliance)]; }
+        case 4: return [toolCall("submit_review", draft)];
+        case 5: return [toolCall("bash", { command: "printf 'TRACKER-5'" })];
+        case 6: return [{ type: "text", text: "Filed TRACKER-5." }];
+        case 7: return [toolCall("submit_review", { ...draft, findings: draft.findings.slice(0, 1), deferredFindings: dispositions })];
+        case 8: return [toolCall("submit_compliance", compliance)];
+        default: return [toolCall("submit_review", review)];
+      }
+    });
+    try {
+      const first = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, controller.signal, f.progress, undefined, f.services, pause);
+      assert.equal(first.resumable, true);
+      const checkpoint = JSON.parse(fs.readFileSync(f.dir.statePath, "utf8"));
+      assert.equal(checkpoint.resumeAction, "reviewBoundary");
+      // Simulate the persisted state from a process that exited without running shutdown handlers.
+      fs.writeFileSync(f.dir.statePath, JSON.stringify({ ...checkpoint, status: "paused" }));
+      fs.appendFileSync(path.join(f.dir.root, "iteration-1", "pause.json"), "\n");
+      const loaded = await loadResumeRun(f.root, "synthetic-run", f.cwd, f.exec);
+      const continuePause = new ReviewPauseControl(async (dialog) => {
+        assert.equal(f.provider.requests, 6);
+        assert.match(dialog.data.turns[0]!.instruction, /discuss resume later/);
+        await dialog.resume();
+        assert.match(lastText, /Filed TRACKER-5\./);
+        assert.match(lastText, /structured Resume control/);
+      });
+      const resumed = await runConductWorkflow("Update work.txt", loaded.config, f.ctx, f.exec, "", loaded.dir, undefined, f.progress, loaded.resume, f.services, continuePause);
+      assert.equal(resumed.success, true);
+      assert.equal(resumed.iterations, 2);
+      assert.equal(f.provider.requests, 9);
+      assert.deepEqual(resumed.lastReview?.deferredFindings, dispositions);
+      const pauseArtifact = JSON.parse(fs.readFileSync(path.join(f.dir.root, "iteration-1", "pause.json"), "utf8"));
+      assert.deepEqual(pauseArtifact.decision.deferredFindings, dispositions);
+      const coderPrompt = fs.readFileSync(path.join(f.dir.root, "iteration-2", "attempt-2", "coder-prompt.md"), "utf8");
+      assert.match(coderPrompt.split("Human-deferred findings")[0]!, /Open item/);
+      assert.doesNotMatch(coderPrompt.split("Human-deferred findings")[0]!, /Defer this item/);
+      assert.match(lastText, /Human-deferred findings[\s\S]*TRACKER-5/);
+      assert.match(lastText, /Git diff since the previous review:[\s\S]*\(empty - no changes\)/);
+    } finally { f.cleanup(); }
+  });
+
+  it("uses the same external reviewer for discussion and structured finalization", async () => {
+    const f = await fixture(false);
+    f.config.models.reviewer = { command: [process.execPath, fileURLToPath(new URL("./fixtures/external-agent.mjs", import.meta.url)), "review-pause"] };
+    const pause = new ReviewPauseControl(async (dialog) => {
+      assert.match(dialog.data.report.findings[0]!.issue, /Optional concern/);
+      await dialog.send("Defer the concern and accept as is.");
+      assert.match(dialog.data.turns[0]!.reply!, /We can defer that concern/);
+      assert.equal(dialog.data.decision, undefined);
+      await dialog.resume();
+    });
+    pause.toggle();
+    try {
+      const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services, pause);
+      assert.equal(result.success, true);
+      assert.equal(result.iterations, 1);
+      assert.equal(f.provider.requests, 3);
+      assert.deepEqual(result.lastReview?.deferredFindings, [{ issue: "Optional concern", reason: "Human deferred this" }]);
+      assert.equal(f.services.usage.snapshot().sessions.filter((s) => s.usageUnknown).length, 3);
+      const iteration = path.join(f.dir.root, "iteration-1");
+      assert.match(fs.readFileSync(path.join(iteration, "review-pause-command-1.json"), "utf8"), /We can defer that concern/);
+      assert.match(fs.readFileSync(path.join(iteration, "review-pause-command-2.json"), "utf8"), /Human accepted/);
+    } finally { f.cleanup(); }
+  });
+
+  it("dismisses an untouched pause without spending another model turn", async () => {
+    const f = await fixture(false);
+    const pause = new ReviewPauseControl(async (dialog) => { await dialog.resume(); });
+    assert.equal(pause.toggle(), true);
+    assert.equal(pause.toggle(), false);
+    assert.equal(pause.toggle(), true);
+    try {
+      const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services, pause);
+      assert.equal(result.success, true);
+      assert.equal(f.provider.requests, 4);
+      assert.equal(pause.requested, false);
     } finally { f.cleanup(); }
   });
 

@@ -38,6 +38,20 @@ it("shows the plan by reference after iteration one for both roles", () => {
   assert.match(coder, /Full plan at plan.json/);
 });
 
+it("carries the deferred register separately, even when the originating review was digested", () => {
+  const deferredFindings = [{ issue: "Originated in review 1", reason: "Already triaged", reference: "TRACKER-1" }];
+  const history = Array.from({ length: 50 }, () => ({ ...pending("Other concern"), deferredFindings }));
+  const prompt = buildReviewerPrompt("task", plan, compliance, "stat", "patch", [], history, undefined, undefined,
+    { deferredFindings, historyWindow: 1, previousReviewPath: "/run/iteration-50/review.json" });
+  assert.match(prompt, /Human-deferred findings[\s\S]*TRACKER-1/);
+  assert.equal(prompt.match(/TRACKER-1/g)?.length, 1);
+  const large = [{ ...deferredFindings[0]!, reason: "long ".repeat(3_000) }];
+  const coder = buildCoderPrompt("task", plan, 51, "", "", undefined,
+    { deferredFindings: large, previousReviewPath: "/run/iteration-50/review.json" });
+  assert.match(coder, /Read the full deferred register at \/run\/iteration-50\/review.json/);
+  assert.ok(coder.length < 8_000);
+});
+
 it("keeps prompt size roughly flat with growing, large review history", () => {
   const longHistory = Array.from({ length: 1_000 }, (_, i) => pending(`Finding ${i}: ${"wide ".repeat(1_000)}`));
   const ten = render(longHistory.slice(0, 10));

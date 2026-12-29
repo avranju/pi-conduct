@@ -318,6 +318,10 @@ export function saveReviewerArtifacts(
   reviewResult: ReviewResult,
 ): void {
   writeText(path.join(iterationDir, "review-response.md"), reviewResponse);
+  saveReview(iterationDir, reviewResult);
+}
+
+export function saveReview(iterationDir: string, reviewResult: ReviewResult): void {
   writeJson(path.join(iterationDir, "review.json"), reviewResult);
 }
 

@@ -22,10 +22,27 @@ if (mode === 'hang') {
   process.stderr.write('err-head\n' + 'y'.repeat(500_000) + '\nerr-tail\n');
 } else {
   const prompt = arg ?? (await Array.fromAsync(process.stdin)).map((chunk) => chunk.toString()).join('');
-  if (mode === 'edit') fs.writeFileSync('work.txt', 'after');
-  console.error(`fixture stderr ${process.env.CONDUCT_FIXTURE ?? ''}`.trim());
-  console.log('```json\n' + JSON.stringify({
-    summary: prompt, filesChanged: mode === 'edit' ? ['work.txt'] : [], planItemsCompleted: [],
-    planItemsSkipped: [], reviewerItemsAddressed: [], commandsRun: [], knownIssues: [],
-  }) + '\n```');
+  if (mode === 'plan') {
+    console.log(JSON.stringify({ goal: 'Update work.txt', assumptions: [], risks: [], filesToInspect: [],
+      filesToModify: [], filesToCreate: [], typesToCreate: [], controlFlow: [], errorHandling: [], tests: [],
+      acceptanceCriteria: [], implementationOrder: [] }));
+  } else if (mode === 'review-pause') {
+    const draft = { status: 'needs_changes', summary: 'One nonessential concern',
+      findings: [{ severity: 'important', issue: 'Optional concern', expectedFix: 'Follow up separately', rationale: 'Not needed now' }],
+      testsToRun: [], riskNotes: [] };
+    if (prompt.includes("The human used Conduct's structured Resume control")) {
+      if (!prompt.includes('We can defer that concern.')) throw new Error('Pause conversation was not replayed');
+      console.log(JSON.stringify({ ...draft, status: 'approved', findings: [], approvalRationale: 'Human accepted',
+        deferredFindings: [{ issue: 'Optional concern', reason: 'Human deferred this' }] }));
+    } else if (prompt.includes('Human instruction:')) {
+      console.log('We can defer that concern.');
+    } else console.log(JSON.stringify(draft));
+  } else {
+    if (mode === 'edit') fs.writeFileSync('work.txt', 'after');
+    console.error(`fixture stderr ${process.env.CONDUCT_FIXTURE ?? ''}`.trim());
+    console.log('```json\n' + JSON.stringify({
+      summary: prompt, filesChanged: mode === 'edit' ? ['work.txt'] : [], planItemsCompleted: [],
+      planItemsSkipped: [], reviewerItemsAddressed: [], commandsRun: [], knownIssues: [],
+    }) + '\n```');
+  }
 }
