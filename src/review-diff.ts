@@ -46,14 +46,32 @@ export async function collectReviewDiff(
     };
     const run = (args: string[]) => git("git", ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", ...args],
       { cwd, env, timeout: 15_000, maxBuffer: 256 * 1024, signal });
-    await run(["add", "-A", "--", ".", `:(top,literal,exclude)${relative}`]);
+    const exclude = `:(top,literal,exclude)${relative}`;
+    // In an ignored parent (commonly .pi/), passing an artifact exclusion to `git add .`
+    // can make Git report the ignored directory as an explicit matching path and fail.
+    // Enumerate modified and nonignored untracked entries, then add just those literal paths.
+    const { stdout: files } = await run(["ls-files", "-z", "--modified", "--others", "--exclude-standard", "--", ".", exclude]);
+    const paths = [...new Set(files.split("\0").filter(Boolean))];
+    if (paths.length) {
+      const pathspecFile = path.join(temporary, "paths");
+      await fs.writeFile(pathspecFile, paths.map((file) => `:(top,literal)${file}\0`).join(""));
+      await run(["add", "-A", `--pathspec-from-file=${pathspecFile}`, "--pathspec-file-nul"]);
+    }
     tree = (await run(["write-tree"])).stdout.trim();
     if (!TREE_ID.test(tree)) throw new Error("Invalid Git tree");
     if (!baseline) return { ...fallback, tree };
     if (!TREE_ID.test(baseline)) throw new Error("Invalid previous review tree");
-    const exclude = `:(top,literal,exclude)${relative}`;
-    const { stdout } = await run(["diff", "--no-ext-diff", "--no-textconv", baseline, tree, "--", ".", exclude]);
-    return { kind: "incremental", text: stdout, tree };
+    try {
+      const { stdout } = await run(["diff", "--no-ext-diff", "--no-textconv", baseline, tree, "--", ".", exclude]);
+      return { kind: "incremental", text: stdout, tree };
+    } catch (error) {
+      const failure = error as { code?: string; stdout?: string };
+      if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && failure.stdout) {
+        return { kind: "incremental", text: failure.stdout, tree,
+          note: "Incremental diff exceeded the Git capture limit; the inline patch is partial." };
+      }
+      throw error;
+    }
   } catch {
     return { ...fallback, tree, note: "Incremental diff unavailable; showing the diff vs base instead." };
   } finally {
