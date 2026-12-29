@@ -55,6 +55,10 @@ describe("synthetic model-backed workflows", () => {
       assert.ok(fs.existsSync(path.join(f.dir.root, "final-summary.md")));
       const transcript = JSON.parse(fs.readFileSync(path.join(f.dir.root, "iteration-1", "coder-transcript.json"), "utf8"));
       assert.ok(transcript.some((message: { role: string; model?: string }) => message.role === "assistant" && message.model === "test"));
+      const savedPrompt = fs.readFileSync(path.join(f.dir.root, "iteration-1", "coder-prompt.md"), "utf8");
+      const userContent = transcript.find((message: { role: string }) => message.role === "user").content;
+      assert.equal(typeof userContent === "string" ? userContent : userContent[0].text, savedPrompt);
+      assert.match(savedPrompt, /Handoff protocol: submit the finished result with submit_compliance/);
     } finally { f.cleanup(); }
   });
 

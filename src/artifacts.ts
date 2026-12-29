@@ -103,6 +103,10 @@ export function savePlannerPrompt(dir: RunDirectory, prompt: string): void {
   writeText(dir.plannerPromptPath, prompt);
 }
 
+export function saveFollowupPrompt(directory: string, role: string, attempt: number, turn: number, prompt: string): void {
+  writeText(path.join(directory, `${role}-prompt-attempt-${attempt}-turn-${turn}.md`), prompt);
+}
+
 export function savePlanRaw(dir: RunDirectory, rawText: string): void {
   writeText(dir.planRawPath, rawText);
 }

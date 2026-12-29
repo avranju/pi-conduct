@@ -362,6 +362,12 @@ shortcut from the run's resolved config.
 | `artifacts.root` | Root directory for run artifacts | `.pi/conduct/runs` |
 | `keybindings.liveOutput` | Key(s) to open/close live sub-agent output | macOS: `["f12"]`; other platforms: `["ctrl+alt+d"]` |
 
+### Context across iterations
+
+The first review gets the diff vs base and the plan inline (with size caps). Later reviews get the diff against the workspace the previous reviewer saw, plus the diff stat vs base. Conduct stores comparison trees under `review-objects/` in the run directory using a temporary Git index; it never stages changes in your index. This baseline is kept even with `artifacts.keepDiffs: false` and works across resume. If a baseline is unavailable, Conduct falls back to the diff vs base.
+
+Later coder and reviewer prompts include the plan's goal and acceptance criteria and point to `plan.json` for details. Long task text is excerpted with a link to `user-prompt.md`. `loop.reviewHistoryWindow` controls the number of recent reports shown in detail (1–5, default 3). Up to 32 older reviews get one-line status and severity counts; the rest are left in their artifacts. If a later reviewer explicitly verifies a fix in `resolvedFindings`, Conduct omits that finding from the earlier inline reports, without changing the saved reports. The role prompt files record what Conduct sent; repair and model retry prompts have their own files.
+
 ### Provider integration and optional model routing
 
 One dedicated `ModelRuntime` is reused for a workflow's role sessions and retries.
