@@ -22,7 +22,8 @@
     "requireApproval": true,
     "requirePassingChecks": false,
     "continueAfterCheckFailure": true,
-    "minorFindingIterationCutoff": 3
+    "minorFindingIterationCutoff": 3,
+    "reviewHistoryWindow": 3
   },
   "safety": {
     "allowNetwork": false,

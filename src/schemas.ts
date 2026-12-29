@@ -255,6 +255,8 @@ export interface ReviewResult {
   testsToRun: string[];
   riskNotes: string[];
   approvalRationale?: string;
+  /** Exact prior `issue` text, only for findings the reviewer verified as fixed. */
+  resolvedFindings?: string[];
 }
 
 /** Runtime JSON Schema supplied to the reviewer for its structured handoff. */
@@ -291,6 +293,7 @@ export const REVIEW_RESULT_JSON_SCHEMA = {
     testsToRun: { type: "array", items: { type: "string" } },
     riskNotes: { type: "array", items: { type: "string" } },
     approvalRationale: { type: "string" },
+    resolvedFindings: { type: "array", items: { type: "string" } },
   },
 } as const;
 
@@ -374,6 +377,7 @@ export interface LoopConfig {
   requirePassingChecks: boolean;
   continueAfterCheckFailure: boolean;
   minorFindingIterationCutoff: number;
+  reviewHistoryWindow: number;
 }
 
 // --- Safety Config ---
@@ -496,6 +500,7 @@ export const DEFAULT_CONFIG: ConductConfig = {
     requirePassingChecks: false,
     continueAfterCheckFailure: true,
     minorFindingIterationCutoff: 3,
+    reviewHistoryWindow: 3,
   },
   safety: {
     allowNetwork: false,
@@ -567,6 +572,8 @@ export interface RunState {
   repoRoot?: string;
   baseHead?: string;
   workspaceFingerprint?: string;
+  /** Tree the last completed review saw, in the run's private Git object store. */
+  reviewBaseline?: string;
   /** Role whose invocation had started when the state was last checkpointed. */
   inFlightRole?: "coder";
   interruptionKind?: "cancelled" | "agent" | "unexpected";

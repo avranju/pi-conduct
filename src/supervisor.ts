@@ -10,7 +10,6 @@ import type {
   ResumeAction,
 } from "./schemas.js";
 import { emptyRunState, isExternalRole, type AgentRole } from "./schemas.js";
-import { stdoutHandoffPrompt } from "./handoffs.js";
 import type { RunDirectory } from "./artifacts.js";
 import { ConductProgress, notify } from "./ui.js";
 import { getLiveOutputKeybindings } from "./keybindings.js";
@@ -30,6 +29,7 @@ import {
 } from "./checks.js";
 import type { Exec } from "./git.js";
 import { collectGitDiff, collectModifiedFiles, fingerprintWorkspace } from "./git.js";
+import { collectReviewDiff } from "./review-diff.js";
 import {
   savePlannerPrompt,
   savePlanRaw,
@@ -43,6 +43,7 @@ import {
   saveGitDiff,
   saveCheckResults,
   saveReviewerPrompt,
+  saveFollowupPrompt,
   saveReviewerArtifacts,
   saveFinalSummary,
 } from "./artifacts.js";
@@ -127,8 +128,7 @@ export async function runConductWorkflow(
     const backend = config.models[role];
     return isExternalRole(backend) ? undefined : backend;
   };
-  const artifactPrompt = (role: AgentRole, prompt: string) =>
-    isExternalRole(config.models[role]) ? stdoutHandoffPrompt(role, prompt) : prompt;
+  const promptArtifacts = { taskPath: runDir?.userPromptPath, planPath: runDir?.planJsonPath, runPath: runDir?.root };
 
   if (!resume) await initializeRunIdentity(state, runDir, exec);
   if (runDir) saveState(runDir, state);
@@ -179,9 +179,12 @@ export async function runConductWorkflow(
     updateState("planning", "planning", { iteration: 0 });
     progress.startStep("Planning", "Starting planner sub-agent…", modelDetails("planner"));
     const plannerPrompt = buildPlannerPrompt(userPrompt, repoContext);
-    if (runDir) savePlannerPrompt(runDir, artifactPrompt("planner", plannerPrompt));
     const plannerResult: PlannerResult = await runPlanner(
       plannerPrompt, config, ctx, signal, progress, services,
+      runDir && ((prompt, attempt, turn) => {
+        if (attempt === 1 && turn === 1) savePlannerPrompt(runDir, prompt);
+        else saveFollowupPrompt(runDir.root, "planner", attempt, turn, prompt);
+      }),
     );
     if (runDir) {
       savePlanRaw(runDir, plannerResult.rawResponse);
@@ -273,14 +276,18 @@ export async function runConductWorkflow(
         ? `This run was interrupted during ${resume.state.stage}. Existing workspace changes may be partial.`
         : undefined;
       const coderPrompt = buildCoderPrompt(
-        userPrompt, plan, iteration, previousFeedback, checkOutputText, recoveryNote,
+        userPrompt, plan, iteration, previousFeedback, checkOutputText, recoveryNote, promptArtifacts,
       );
       const coderIterationDir = runDir
         ? getIterationAttemptDir(runDir, iteration, state.attempt)
         : undefined;
-      if (coderIterationDir) saveCoderPrompt(coderIterationDir, artifactPrompt("coder", coderPrompt));
       updateState(coderStage, "coder", { iteration, inFlightRole: "coder" });
-      coderResult = await runCoder(coderPrompt, config, ctx, signal, progress, services, `iteration ${iteration} coder`);
+      coderResult = await runCoder(coderPrompt, config, ctx, signal, progress, services, `iteration ${iteration} coder`,
+        coderIterationDir ? (prompt, attempt, turn) => {
+          if (attempt === 1 && turn === 1) saveCoderPrompt(coderIterationDir, prompt);
+          else saveFollowupPrompt(coderIterationDir, "coder", attempt, turn, prompt);
+        } : undefined,
+      );
       lastCoderCompliance = coderResult.compliance;
       if (coderIterationDir && runDir) {
         saveCoderArtifacts(coderIterationDir, coderResult.rawResponse, coderResult.compliance ?? {
@@ -304,23 +311,6 @@ export async function runConductWorkflow(
       await checkpoint("runningChecks", "checks", { iteration, inFlightRole: undefined });
     }
 
-    // --- Collect Git Diff (§8) ---
-    progress.setActivity("Collecting the implementation diff…");
-    const artifactExcludes = runDir ? [runDir.root] : [];
-    const diff = await collectGitDiff(exec, artifactExcludes);
-    lastDiffStat = diff.stat;
-    const modifiedFiles = await collectModifiedFiles(exec, artifactExcludes);
-    lastModifiedFiles = modifiedFiles;
-
-    if (runDir && config.artifacts.keepDiffs) {
-      const iterDir = getIterationAttemptDir(runDir, iteration, state.attempt);
-      saveGitDiff(iterDir, diff.diff, diff.stat);
-    }
-
-    if (signal?.aborted) {
-      return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, lastChecks, lastReview, diff.stat);
-    }
-
     // --- Running Checks (§9) ---
     let checks = lastChecks;
     if (action !== "reviewer") {
@@ -332,10 +322,20 @@ export async function runConductWorkflow(
       );
       lastChecks = checks;
       if (runDir) saveCheckResults(getIterationAttemptDir(runDir, iteration, state.attempt), checks);
-      if (signal?.aborted) {
-        return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
-      }
-      action = "reviewer";
+    }
+
+    // Capture after checks so the reviewer sees any edits made by format commands too.
+    progress.setActivity("Collecting the implementation diff…");
+    const artifactExcludes = runDir ? [runDir.root] : [];
+    const diff = await collectGitDiff(exec, artifactExcludes);
+    lastDiffStat = diff.stat;
+    const modifiedFiles = await collectModifiedFiles(exec, artifactExcludes);
+    lastModifiedFiles = modifiedFiles;
+    if (runDir && config.artifacts.keepDiffs) {
+      saveGitDiff(getIterationAttemptDir(runDir, iteration, state.attempt), diff.diff, diff.stat);
+    }
+    if (signal?.aborted) {
+      return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
     }
     const checksPass = evaluateRequiredChecks(checks, config.loop.requirePassingChecks);
     await checkpoint("reviewing", "reviewer", { iteration, checksPass });
@@ -396,6 +396,11 @@ export async function runConductWorkflow(
       .flatMap((group) => group.results)
       .find((result) => result.artifactPath)?.artifactPath;
 
+    const reviewDiff = await collectReviewDiff(exec, runDir?.root, diff.diff, state.reviewBaseline, signal);
+    if (reviewDiff.note) reviewerNotes.push(reviewDiff.note);
+    if (signal?.aborted) {
+      return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
+    }
     const reviewerPrompt = buildReviewerPrompt(
       userPrompt,
       plan,
@@ -409,7 +414,7 @@ export async function runConductWorkflow(
         knownIssues: [],
       },
       diff.stat,
-      diff.diff,
+      reviewDiff.text,
       checks.flatMap((g) => g.results),
       reviewHistory,
       reviewerNotes.length > 0 ? reviewerNotes.join("\n\n") : undefined,
@@ -418,12 +423,12 @@ export async function runConductWorkflow(
         : runDir
           ? path.join(getIterationAttemptDir(runDir, iteration, state.attempt), "checks")
           : undefined,
+      { ...promptArtifacts, iteration, historyWindow: config.loop.reviewHistoryWindow, diffKind: reviewDiff.kind },
     );
 
     const reviewerIterationDir = runDir
       ? getIterationAttemptDir(runDir, iteration, state.attempt)
       : undefined;
-    if (reviewerIterationDir) saveReviewerPrompt(reviewerIterationDir, artifactPrompt("reviewer", reviewerPrompt));
     const reviewerResult: ReviewerResult = await runReviewer(
       reviewerPrompt,
       config,
@@ -432,6 +437,10 @@ export async function runConductWorkflow(
       progress,
       services,
       `iteration ${iteration} reviewer`,
+      reviewerIterationDir ? (prompt, attempt, turn) => {
+        if (attempt === 1 && turn === 1) saveReviewerPrompt(reviewerIterationDir, prompt);
+        else saveFollowupPrompt(reviewerIterationDir, "reviewer", attempt, turn, prompt);
+      } : undefined,
     );
 
     if (reviewerIterationDir && runDir) {
@@ -457,6 +466,7 @@ export async function runConductWorkflow(
 
     const counts = countFindings(reviewerResult.review);
     updateState("reviewing", "reviewer", {
+      reviewBaseline: reviewDiff.tree,
       reviewStatus: reviewerResult.review.status,
       reviewFindingCount: counts,
     });

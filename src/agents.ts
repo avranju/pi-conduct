@@ -169,6 +169,8 @@ export async function withTransientRetry<T extends RetryableResult>(
   throw lastThrown ?? new Error("Conduct agent was cancelled");
 }
 
+export type RolePromptObserver = (prompt: string, attempt: number, turn: number) => void;
+
 interface RoleResult<R extends AgentRole> extends RetryableResult {
   rawResponse: string;
   output: RoleOutputs[R] | null;
@@ -179,12 +181,14 @@ interface RoleResult<R extends AgentRole> extends RetryableResult {
 async function runRole<R extends AgentRole>(
   role: R, prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
   signal?: AbortSignal, progress?: AgentProgressObserver, services?: WorkflowAgentServices,
-  label: string = role,
+  label: string = role, onPrompt?: RolePromptObserver,
 ): Promise<RoleResult<R>> {
   const backend = config.models[role];
   if (isExternalRole(backend)) {
     progress?.observeExternal?.({ role, executable: backend.command[0] });
-    const transcript = await runExternalCommand(backend, ctx.cwd, stdoutHandoffPrompt(role, prompt), signal);
+    const externalPrompt = stdoutHandoffPrompt(role, prompt);
+    onPrompt?.(externalPrompt, 1, 1);
+    const transcript = await runExternalCommand(backend, ctx.cwd, externalPrompt, signal);
     services?.usage.recordExternal(role, label);
     const parsed = extractHandoff(role, transcript.stdout);
     const errors = transcript.failure ? [transcript.failure] : parsed.errors;
@@ -215,11 +219,15 @@ async function runRole<R extends AgentRole>(
       const recovery = attempt > 1 && role === "coder"
         ? "\nA prior attempt failed and may have left partial edits. Inspect the current tree, preserve correct work, and reconcile it before editing."
         : "";
-      await session.prompt(`${prompt}${recovery}\n\nHandoff protocol: submit the finished result with ${HANDOFF_NAMES[role]}. Call it ALONE after all other tools finish. Do not use prose or a fenced JSON block as the handoff.`);
+      const initialPrompt = `${prompt}${recovery}\n\nHandoff protocol: submit the finished result with ${HANDOFF_NAMES[role]}. Call it ALONE after all other tools finish. Do not use prose or a fenced JSON block as the handoff.`;
+      onPrompt?.(initialPrompt, attempt, 1);
+      await session.prompt(initialPrompt);
       let text = session.getLastAssistantText() ?? "";
       let validation = extractHandoff(role, text, handoff.value);
       for (let repair = 0; repair < 2 && !validation.valid && !signal?.aborted && !session.state.errorMessage; repair++) {
-        await session.prompt(`Correct the handoff without repeating completed file changes. Errors:\n${validation.errors.join("\n")}\nCall ${HANDOFF_NAMES[role]} ALONE with the corrected result.`);
+        const repairPrompt = `Correct the handoff without repeating completed file changes. Errors:\n${validation.errors.join("\n")}\nCall ${HANDOFF_NAMES[role]} ALONE with the corrected result.`;
+        onPrompt?.(repairPrompt, attempt, repair + 2);
+        await session.prompt(repairPrompt);
         text = session.getLastAssistantText() ?? "";
         validation = extractHandoff(role, text, handoff.value);
       }
@@ -250,8 +258,9 @@ export interface PlannerResult {
 export async function runPlanner(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
   signal?: AbortSignal, progress?: AgentProgressObserver, services?: WorkflowAgentServices,
+  onPrompt?: RolePromptObserver,
 ): Promise<PlannerResult> {
-  const { output, ...result } = await runRole("planner", prompt, config, ctx, signal, progress, services);
+  const { output, ...result } = await runRole("planner", prompt, config, ctx, signal, progress, services, "planner", onPrompt);
   return { ...result, plan: output };
 }
 
@@ -262,9 +271,9 @@ export interface CoderResult {
 export async function runCoder(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
   signal?: AbortSignal, progress?: AgentProgressObserver, services?: WorkflowAgentServices,
-  label = "coder",
+  label = "coder", onPrompt?: RolePromptObserver,
 ): Promise<CoderResult> {
-  const { output, ...result } = await runRole("coder", prompt, config, ctx, signal, progress, services, label);
+  const { output, ...result } = await runRole("coder", prompt, config, ctx, signal, progress, services, label, onPrompt);
   return { ...result, compliance: output };
 }
 
@@ -275,9 +284,9 @@ export interface ReviewerResult {
 export async function runReviewer(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
   signal?: AbortSignal, progress?: AgentProgressObserver, services?: WorkflowAgentServices,
-  label = "reviewer",
+  label = "reviewer", onPrompt?: RolePromptObserver,
 ): Promise<ReviewerResult> {
-  const { output, ...result } = await runRole("reviewer", prompt, config, ctx, signal, progress, services, label);
+  const { output, ...result } = await runRole("reviewer", prompt, config, ctx, signal, progress, services, label, onPrompt);
   return {
     ...result,
     review: result.valid && output ? output : {

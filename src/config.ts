@@ -178,6 +178,12 @@ export function validateConfig(config: ConductConfig): string[] {
     config.loop.maxIterations = 1;
   }
 
+  const historyWindow = config.loop.reviewHistoryWindow;
+  if (!Number.isInteger(historyWindow) || historyWindow < 1 || historyWindow > 5) {
+    warnings.push("WARNING: loop.reviewHistoryWindow must be an integer from 1 to 5; using 3");
+    config.loop.reviewHistoryWindow = DEFAULT_CONFIG.loop.reviewHistoryWindow;
+  }
+
   // §4.2.3: Empty test/lint/format commands when requirePassingChecks is true
   if (config.loop.requirePassingChecks) {
     if (config.commands.format.length === 0) {
