@@ -121,6 +121,14 @@ in-flight coder are retained and reconciled by the restarted coder, provided
 `HEAD` has not changed; changes while any non-writing or pending stage was
 active are still rejected.
 
+### Pause at a review boundary
+
+While Conduct is working, press `Ctrl+Alt+P` to request a pause (press it again to cancel the request). Conduct waits for the next valid review; it doesn't interrupt a coder or start the next fix while you're deciding. The pause shows the review with numbered findings. Type freeform instructions and press Enter to talk to the reviewer. For example: “Fix findings 2 and 5, file the others in our tracker, and defer those until later.”
+
+The reviewer uses its normal tool allowlist and safe-bash settings. It may use an installed tracker CLI when you ask, but Conduct doesn't parse dispositions, file issues itself, or grant more shell access. The reviewer reports tool failures in the conversation. It owns the updated report; deferred findings are kept separate from actionable feedback and remain visible to later reviewers.
+
+Press **Ctrl+R** to have the reviewer finalize the report and continue. Saying “resume” in conversation doesn't do it. You can ask to stop and accept the current implementation; an approved updated report ends the workflow if required checks pass. **Esc** before sending any instructions dismisses the pause unchanged. After sending instructions, **Esc** saves and leaves the run paused instead. **Ctrl+D** saves and leaves even before you speak. Quitting Pi while paused also preserves the review and conversation in `iteration-N/pause.json`; `/conduct resume <run-id>` reopens the pause without repeating checks or the review. Interrupted instructions are not automatically replayed (they may already have had side effects).
+
 When the workflow ends, Conduct persists a rendered **result card** in the parent
 session and removes the live widget. The card survives session reopening and
 contains the outcome, modified files, checks, review, artifacts, resume command,

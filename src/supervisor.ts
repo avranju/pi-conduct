@@ -43,12 +43,14 @@ import {
   saveCheckResults,
   saveReviewerPrompt,
   saveReviewerArtifacts,
+  saveReview,
   saveFinalSummary,
 } from "./artifacts.js";
 import { buildPlannerPrompt, buildCoderPrompt, buildReviewerPrompt } from "./prompts.js";
 import { countFindings, hasNonMinorFindings, truncate } from "./utils.js";
 import { initializeRunIdentity, type ResumeWorkflowData } from "./resume.js";
 import type { WorkflowAgentServices } from "./runtime.js";
+import { runReviewPause, savePausedReview, type PausedReview, type ReviewPauseControl } from "./pause.js";
 
 // ============================================================================
 // Supervisor - Main Workflow Orchestrator (§6, §13)
@@ -77,6 +79,7 @@ export async function runConductWorkflow(
   progress = new ConductProgress(ctx, getLiveOutputKeybindings(config)),
   resume?: ResumeWorkflowData,
   services?: WorkflowAgentServices,
+  pause?: ReviewPauseControl,
 ): Promise<WorkflowResult> {
   const state: RunState = resume
     ? {
@@ -128,7 +131,7 @@ export async function runConductWorkflow(
 
   const finishInterrupted = async (
     reason: string,
-    kind: "cancelled" | "agent" | "unexpected",
+    kind: "cancelled" | "agent" | "unexpected" | "paused",
     iterations: number,
     modifiedFiles: string[] = [],
     checks: CheckGroup[] = [],
@@ -143,9 +146,9 @@ export async function runConductWorkflow(
       { stat: diffStat, modifiedFiles },
       artifactPath,
     ), "", `Resume with: /conduct resume ${path.basename(artifactPath)}`].join("\n");
-    state.status = "interrupted";
+    state.status = kind === "paused" ? "paused" : "interrupted";
     state.error = reason;
-    state.interruptionKind = kind;
+    state.interruptionKind = kind === "paused" ? undefined : kind;
     if (runDir) {
       state.workspaceFingerprint = await fingerprintWorkspace(exec, [runDir.root]);
       state.updatedAt = new Date().toISOString();
@@ -266,7 +269,7 @@ export async function runConductWorkflow(
         ? `This run was interrupted during ${resume.state.stage}. Existing workspace changes may be partial.`
         : undefined;
       const coderPrompt = buildCoderPrompt(
-        userPrompt, plan, iteration, previousFeedback, checkOutputText, recoveryNote,
+        userPrompt, plan, iteration, previousFeedback, checkOutputText, recoveryNote, lastReview?.deferredFindings,
       );
       const coderIterationDir = runDir
         ? getIterationAttemptDir(runDir, iteration, state.attempt)
@@ -316,7 +319,7 @@ export async function runConductWorkflow(
 
     // --- Running Checks (§9) ---
     let checks = lastChecks;
-    if (action !== "reviewer") {
+    if (action !== "reviewer" && action !== "reviewBoundary") {
       progress.setActivity("Running configured checks…");
       checks = await runConfiguredChecks(
         { format: config.commands.format, lint: config.commands.lint, test: config.commands.test },
@@ -331,7 +334,7 @@ export async function runConductWorkflow(
       action = "reviewer";
     }
     const checksPass = evaluateRequiredChecks(checks, config.loop.requirePassingChecks);
-    await checkpoint("reviewing", "reviewer", { iteration, checksPass });
+    if (action !== "reviewBoundary") await checkpoint("reviewing", "reviewer", { iteration, checksPass });
     progress.completeStep();
 
     // §16.4: if checks fail and continueAfterCheckFailure is false, stop now.
@@ -360,98 +363,82 @@ export async function runConductWorkflow(
       };
     }
 
-    // --- Reviewing (§12) ---
-    updateState("reviewing", "reviewer", { iteration });
-    progress.startStep(
-      `Review ${iteration}/${config.loop.maxIterations}`,
-      "Starting reviewer sub-agent…",
-      config.models.reviewer,
-    );
-
-    // §16.3: flag when the coder made no progress so the reviewer can judge
-    // whether the failure is recoverable or a blocker.
-    const reviewerNotes: string[] = [];
-    if (!diff.diff.trim()) {
-      reviewerNotes.push(
-        "The coder produced no git diff this iteration (no file changes detected). " +
-          "Determine whether this is a recoverable failure (e.g. the coder misread the task) " +
-          "or a blocker requiring user intervention. If recoverable, return needs_changes with " +
-          "specific guidance; otherwise return blocked.",
+    // --- Reviewing (§12) or restoring an already-completed review boundary ---
+    let pauseData: PausedReview | undefined;
+    let reviewerResult: ReviewerResult;
+    if (action === "reviewBoundary") {
+      pauseData = resume?.pausedReview;
+      if (!pauseData) throw new Error("Conduct has no saved review pause");
+      reviewerResult = { review: pauseData.report, rawResponse: "", valid: true, transcript: "[]" };
+    } else {
+      updateState("reviewing", "reviewer", { iteration });
+      progress.startStep(`Review ${iteration}/${config.loop.maxIterations}`, "Starting reviewer sub-agent…", config.models.reviewer);
+      const reviewerNotes: string[] = [];
+      if (!diff.diff.trim()) {
+        reviewerNotes.push("The coder produced no git diff this iteration (no file changes detected). " +
+          "Determine whether this is recoverable (return needs_changes with guidance) or blocked.");
+      }
+      if (!coderResult.valid) reviewerNotes.push(`The coder's compliance report was malformed: ${coderResult.errors?.join(", ")}`);
+      const savedCheckArtifact = checks.flatMap((group) => group.results).find((result) => result.artifactPath)?.artifactPath;
+      const reviewerIterationDir = runDir ? getIterationAttemptDir(runDir, iteration, state.attempt) : undefined;
+      const reviewerPrompt = buildReviewerPrompt(
+        userPrompt, plan, coderResult.compliance ?? {
+          summary: "(none)", filesChanged: [], planItemsCompleted: [], planItemsSkipped: [],
+          reviewerItemsAddressed: [], commandsRun: [], knownIssues: [],
+        },
+        diff.stat, diff.diff, checks.flatMap((g) => g.results), reviewHistory,
+        reviewerNotes.length ? reviewerNotes.join("\n\n") : undefined,
+        savedCheckArtifact ? path.dirname(savedCheckArtifact)
+          : reviewerIterationDir ? path.join(reviewerIterationDir, "checks") : undefined,
+        lastReview?.deferredFindings,
       );
-    }
-    if (!coderResult.valid) {
-      reviewerNotes.push(
-        `The coder's compliance report was malformed: ${coderResult.errors?.join(", ")}`,
-      );
-    }
-
-    const savedCheckArtifact = checks
-      .flatMap((group) => group.results)
-      .find((result) => result.artifactPath)?.artifactPath;
-
-    const reviewerPrompt = buildReviewerPrompt(
-      userPrompt,
-      plan,
-      coderResult.compliance ?? {
-        summary: "(none)",
-        filesChanged: [],
-        planItemsCompleted: [],
-        planItemsSkipped: [],
-        reviewerItemsAddressed: [],
-        commandsRun: [],
-        knownIssues: [],
-      },
-      diff.stat,
-      diff.diff,
-      checks.flatMap((g) => g.results),
-      reviewHistory,
-      reviewerNotes.length > 0 ? reviewerNotes.join("\n\n") : undefined,
-      savedCheckArtifact
-        ? path.dirname(savedCheckArtifact)
-        : runDir
-          ? path.join(getIterationAttemptDir(runDir, iteration, state.attempt), "checks")
-          : undefined,
-    );
-
-    const reviewerIterationDir = runDir
-      ? getIterationAttemptDir(runDir, iteration, state.attempt)
-      : undefined;
-    if (reviewerIterationDir) saveReviewerPrompt(reviewerIterationDir, reviewerPrompt);
-    const reviewerResult: ReviewerResult = await runReviewer(
-      reviewerPrompt,
-      config,
-      ctx,
-      signal,
-      progress,
-      services,
-      `iteration ${iteration} reviewer`,
-    );
-
-    if (reviewerIterationDir && runDir) {
-      saveReviewerArtifacts(reviewerIterationDir, reviewerResult.rawResponse, reviewerResult.review);
-      saveTranscript(
-        runDir,
-        path.join(reviewerIterationDir, "reviewer-transcript.json"),
-        reviewerResult.transcript,
-        config.artifacts.keepTranscripts,
-      );
+      if (reviewerIterationDir) saveReviewerPrompt(reviewerIterationDir, reviewerPrompt);
+      reviewerResult = await runReviewer(reviewerPrompt, config, ctx, signal, progress, services, `iteration ${iteration} reviewer`);
+      // Only the human-led pause can change the durable dispositions. The reviewer interprets
+      // the register semantically; Conduct does not match it against the active findings list.
+      reviewerResult.review = { ...reviewerResult.review, deferredFindings: lastReview?.deferredFindings };
+      if (reviewerIterationDir && runDir) {
+        saveReviewerArtifacts(reviewerIterationDir, reviewerResult.rawResponse, reviewerResult.review);
+        saveTranscript(runDir, path.join(reviewerIterationDir, "reviewer-transcript.json"),
+          reviewerResult.transcript, config.artifacts.keepTranscripts);
+      }
+      if (signal?.aborted) {
+        return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
+      }
+      if (reviewerResult.interrupted) {
+        return finishInterrupted(reviewerResult.errors?.join(", ") ?? "Reviewer agent was interrupted", "agent", iteration, modifiedFiles, checks, lastReview, diff.stat);
+      }
+      progress.completeStep();
+      if (pause?.requested && reviewerResult.valid) {
+        pauseData = { version: 1, report: reviewerResult.review, turns: [], reviewAttempt: state.attempt };
+      }
     }
 
-    if (signal?.aborted) {
-      return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
-    }
-    if (reviewerResult.interrupted) {
-      return finishInterrupted(reviewerResult.errors?.join(", ") ?? "Reviewer agent was interrupted", "agent", iteration, modifiedFiles, checks, lastReview, diff.stat);
+    if (pauseData) {
+      const data = pauseData;
+      const persist = () => { if (runDir) savePausedReview(runDir, iteration, data); };
+      persist();
+      // Store pause.json before pointing state at it; resume will not rerun checks or review.
+      await checkpoint("paused", "reviewBoundary", { status: "paused", iteration,
+        reviewStatus: data.report.status, reviewFindingCount: countFindings(data.report) });
+      progress.startStep(`Review pause ${iteration}/${config.loop.maxIterations}`, "Waiting for reviewer discussion…");
+      const decision = data.decision ?? (pause && await runReviewPause({
+        data, control: pause, persist, userPrompt, config, ctx, iteration, attempt: state.attempt,
+        planPath: runDir?.planJsonPath, services, signal,
+      }));
+      if (!decision || signal?.aborted) {
+        return finishInterrupted("Review pause saved", "paused", iteration, modifiedFiles, checks, data.report, diff.stat);
+      }
+      reviewerResult.review = decision;
+      if (runDir) saveReview(getIterationAttemptDir(runDir, iteration, data.reviewAttempt), decision);
+      progress.completeStep();
     }
 
     reviewHistory.push(reviewerResult.review);
     lastReview = reviewerResult.review;
-    progress.completeStep();
-
-    const counts = countFindings(reviewerResult.review);
-    updateState("reviewing", "reviewer", {
+    updateState(pauseData ? "paused" : "reviewing", pauseData ? "reviewBoundary" : "reviewer", {
       reviewStatus: reviewerResult.review.status,
-      reviewFindingCount: counts,
+      reviewFindingCount: countFindings(reviewerResult.review),
     });
 
     const requiredChecksPass = checksPass;
@@ -583,7 +570,7 @@ export async function runConductWorkflow(
 
     // --- Continue to next iteration ---
     lastChecks = checks;
-    await checkpoint("fixing", "coder", { iteration: iteration + 1 });
+    await checkpoint("fixing", "coder", { status: "running", iteration: iteration + 1 });
   }
 
   // Loop exited without a verdict (e.g. aborted).

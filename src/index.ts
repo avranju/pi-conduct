@@ -41,6 +41,8 @@ import { WorkflowOwner, type ActiveWorkflow } from "./lifecycle.js";
 import { publishResult, registerResultRenderer } from "./results.js";
 import { formatUsage } from "./usage.js";
 import { getLiveOutputKeybindings, matchesAnyKey } from "./keybindings.js";
+import { REVIEW_PAUSE_KEY, ReviewPauseControl } from "./pause.js";
+import { createPauseView } from "./pause-ui.js";
 
 // ============================================================================
 // Pi Conduct Extension - Entry Point (§3)
@@ -242,6 +244,7 @@ export default function conductExtension(pi: ExtensionAPI) {
     let services: WorkflowAgentServices | undefined;
     const liveOutputKeybindings = getLiveOutputKeybindings(config);
     const progress = new ConductProgress(ctx, liveOutputKeybindings);
+    const pause = new ReviewPauseControl(createPauseView(ctx));
     activeProgress = progress;
     activeRun.addCleanup(() => {
       progress.clear();
@@ -279,7 +282,7 @@ export default function conductExtension(pi: ExtensionAPI) {
     const showDetailsOnShortcut = ctx.ui.onTerminalInput((data) => {
       if (
         isKeyRelease(data) ||
-        progress.isShowingDetails() ||
+        progress.isShowingDetails() || pause.active ||
         cancellationConfirmationOpen ||
         !matchesAnyKey(data, liveOutputKeybindings)
       ) return;
@@ -292,13 +295,19 @@ export default function conductExtension(pi: ExtensionAPI) {
       if (
         isKeyRelease(data) ||
         !getKeybindings().matches(data, "app.interrupt") ||
-        progress.isShowingDetails() ||
+        progress.isShowingDetails() || pause.active ||
         cancellationConfirmationOpen
       ) return;
       void requestCancellation();
       return { consume: true };
     });
     activeRun.addCleanup(cancelOnEscape);
+    const togglePause = ctx.ui.onTerminalInput((data) => {
+      if (isKeyRelease(data) || pause.active || cancellationConfirmationOpen || !matchesAnyKey(data, [REVIEW_PAUSE_KEY])) return;
+      ctx.ui.notify(pause.toggle() ? "Conduct will pause at the next review boundary" : "Conduct pause request cleared", "info");
+      return { consume: true };
+    });
+    activeRun.addCleanup(togglePause);
     const forwardHostAbort = () => controller.abort();
     if (ctx.signal) {
       if (ctx.signal.aborted) controller.abort();
@@ -326,6 +335,7 @@ export default function conductExtension(pi: ExtensionAPI) {
         progress,
         resume,
         services,
+        pause,
       );
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -364,6 +374,7 @@ export default function conductExtension(pi: ExtensionAPI) {
       cancellationConfirmationController?.abort();
       showDetailsOnShortcut();
       cancelOnEscape();
+      togglePause();
       ctx.signal?.removeEventListener("abort", forwardHostAbort);
       releaseLock?.();
     }

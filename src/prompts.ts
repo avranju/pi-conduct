@@ -3,6 +3,7 @@ import {
   type CoderCompliance,
   type ReviewResult,
   type CheckResult,
+  type DeferredFinding,
 } from "./schemas.js";
 
 // ============================================================================
@@ -56,6 +57,7 @@ export function buildCoderPrompt(
   previousReviewerFeedback: string,
   checkOutput: string,
   recoveryNote?: string,
+  deferredFindings: DeferredFinding[] = [],
 ): string {
   const parts: string[] = [
     `You are the coder agent for Pi Conduct.`,
@@ -95,6 +97,8 @@ export function buildCoderPrompt(
   } else {
     parts.push(`Previous reviewer feedback: (none - first iteration)`);
   }
+
+  if (deferredFindings.length) parts.push(formatDeferredFindings(deferredFindings));
 
   if (checkOutput) {
     parts.push(
@@ -140,6 +144,7 @@ export function buildReviewerPrompt(
   reviewHistory: ReviewResult[],
   notes?: string,
   checkArtifactDir?: string,
+  deferredFindings: DeferredFinding[] = [],
 ): string {
   const checkOutputText = formatCheckOutputs(checkOutputs, checkArtifactDir);
   const reviewHistoryText =
@@ -191,6 +196,7 @@ export function buildReviewerPrompt(
     `---`,
     reviewHistoryText,
     `---`,
+    formatDeferredFindings(deferredFindings),
     ``,
     notes ? `Supervisor notes:\n---\n${notes}\n---\n` : "",
     ``,
@@ -200,6 +206,7 @@ export function buildReviewerPrompt(
     `- Be specific.`,
     `- Distinguish blocking issues from minor polish.`,
     `- Do not ask for unnecessary changes.`,
+    `- Carry human-deferred findings as context only. Do not reopen them as active findings or change the disposition register in an ordinary review.`,
     `- Do not approve if configured required checks are failing, unless the failures are clearly unrelated and explain why.`,
     `- If approved, include approvalRationale.`,
     `- If needs_changes, include actionable expectedFix values.`,
@@ -238,6 +245,12 @@ export function buildReviewerRepairPrompt(errors?: string[]): string {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+export function formatDeferredFindings(findings: DeferredFinding[]): string {
+  return findings.length
+    ? `Human-deferred findings (not work items; honor these dispositions semantically and do not reopen or fix them):\n${JSON.stringify(findings, null, 2)}\n`
+    : "";
+}
 
 function formatCheckOutputs(checks: CheckResult[], checkArtifactDir?: string): string {
   if (checks.length === 0) return "(no checks configured)";
