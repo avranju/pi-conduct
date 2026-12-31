@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, Text, TuiAltScreen, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as Theme;
-import { LiveOutputViewer } from "../src/ui.js";
+import { ConductProgress, LiveOutputViewer } from "../src/ui.js";
+import { mergeConfig, validateConfig } from "../src/config.js";
+import { getPauseKeybindings } from "../src/keybindings.js";
+import { DEFAULT_CONFIG } from "../src/schemas.js";
 
 function terminal(): Terminal & { columns: number; rows: number } {
   return {
@@ -75,5 +78,43 @@ describe("native live output viewport", () => {
       assert.ok(f.invalidated > 0);
       assert.match(f.tui.getScreenLines().join("\n"), /UPDATED Conduct output/);
     } finally { f.tui.stop({ preserveScreen: true }); }
+  });
+
+  it("shows pause pending marker and configurable pause shortcut in ConductProgress", () => {
+    let widgetFactory: (() => { render: (w: number) => string[] }) | undefined;
+    let lastStatus: string | undefined;
+    const ctx = {
+      ui: {
+        theme,
+        setWidget: (_key: string, factory: typeof widgetFactory) => { widgetFactory = factory; },
+        setStatus: (_key: string, status: string | undefined) => { lastStatus = status; },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    const merged = mergeConfig(structuredClone(DEFAULT_CONFIG), {
+      keybindings: { liveOutput: ["f12"], pause: ["f10"] },
+    });
+    assert.deepEqual(validateConfig(merged), []);
+    assert.deepEqual(getPauseKeybindings(merged), ["f10"]);
+
+    const progress = new ConductProgress(ctx, ["f12"], getPauseKeybindings(merged));
+    try {
+      progress.startStep("Implementation 1/5", "Editing files…");
+      const idleLines = widgetFactory!().render(120).join("\n");
+      assert.match(idleLines, /F10: pause at review/);
+      assert.doesNotMatch(idleLines, /⏸ pause requested/);
+      assert.equal(lastStatus, "Conduct: Implementation 1/5");
+
+      progress.setPauseRequested(true);
+      const pendingLines = widgetFactory!().render(120).join("\n");
+      assert.match(pendingLines, /⏸ pause requested/);
+      assert.match(pendingLines, /F10 to cancel/);
+      assert.match(lastStatus ?? "", /⏸ pause requested/);
+
+      progress.setPauseRequested(false);
+      assert.doesNotMatch(widgetFactory!().render(120).join("\n"), /⏸ pause requested/);
+    } finally {
+      progress.clear();
+    }
   });
 });

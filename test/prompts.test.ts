@@ -14,15 +14,25 @@ const render = (history: ReviewResult[], historyWindow?: number) => buildReviewe
   { planPath: "/runs/sample/plan.json", runPath: "/runs/sample", historyWindow, diffKind: history.length ? "incremental" : "base" },
 );
 
-it("digests older reviews, keeps recent detail, and elides explicitly verified findings", () => {
+it("digests older reviews, keeps recent detail, and elides explicitly verified findings by text or finding ID", () => {
   const prompt = render([
-    pending("old-issue"), { ...pending("verified-issue"), summary: "old summary" },
-    { ...pending("open-issue"), resolvedFindings: ["verified-issue"] },
+    pending("old-issue"),
+    {
+      ...pending("verified-issue"),
+      summary: "old summary",
+      findings: [
+        { severity: "important", issue: "verified-issue", expectedFix: "fix", rationale: "r" },
+        { severity: "minor", issue: "id-verified-issue", expectedFix: "fix", rationale: "r" },
+        { severity: "minor", issue: "still-open-issue", expectedFix: "fix", rationale: "r" },
+      ],
+    },
+    { ...pending("open-issue"), resolvedFindings: ["verified-issue", "r2-f2"] },
   ], 2);
   assert.match(prompt, /Review 1: needs_changes \(0 blocking, 1 important, 0 minor\)/);
-  assert.doesNotMatch(prompt, /old-issue|verified-issue/);
+  assert.doesNotMatch(prompt, /old-issue|verified-issue|id-verified-issue/);
   assert.match(prompt, /--- Review 2 ---[\s\S]*old summary/);
-  assert.match(prompt, /"issue": "open-issue"/);
+  assert.match(prompt, /"id": "R2-F3"[\s\S]*"issue": "still-open-issue"/);
+  assert.match(prompt, /"id": "R3-F1"[\s\S]*"issue": "open-issue"/);
   assert.match(prompt, /Git diff since the previous review:[\s\S]*delta-only patch/);
   assert.match(prompt, /Git diff stat vs base:[\s\S]*base stat/);
 });

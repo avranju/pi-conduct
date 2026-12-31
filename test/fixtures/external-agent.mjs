@@ -20,6 +20,41 @@ if (mode === 'hang') {
 } else if (mode === 'large') {
   process.stdout.write('head\n' + 'x'.repeat(500_000) + '\ntail\n');
   process.stderr.write('err-head\n' + 'y'.repeat(500_000) + '\nerr-tail\n');
+} else if (mode === 'noisy-log') {
+  console.log('INFO starting review {debug: true}');
+  console.log('Checking "unmatched quote and { stray brace');
+  console.log(JSON.stringify({
+    status: 'approved',
+    summary: 'All good with } brace and "escaped" quote',
+    findings: [],
+    testsToRun: [],
+    riskNotes: [],
+    approvalRationale: 'Verified after noisy log',
+  }));
+  console.log('INFO done {trailing: false}');
+} else if (mode === 'noisy-fence') {
+  console.log('Here is the snippet I inspected:\n```ts\nconst cfg = { debug: true };\n```\nAnd my review:\n```json\n' + JSON.stringify({
+    status: 'approved',
+    summary: 'Verified after ts fence',
+    findings: [],
+    testsToRun: [],
+    riskNotes: [],
+    approvalRationale: 'Clean diff',
+  }, null, 2) + '\n```');
+} else if (mode === 'bg-stdout' || mode === 'bg-ignore') {
+  const child = spawn(process.execPath, [new URL(import.meta.url).pathname, 'heartbeat', arg], {
+    stdio: mode === 'bg-stdout' ? ['ignore', 'inherit', 'inherit'] : 'ignore',
+  });
+  child.unref();
+  console.log(JSON.stringify({
+    summary: 'Done with background child',
+    filesChanged: [],
+    planItemsCompleted: [],
+    planItemsSkipped: [],
+    reviewerItemsAddressed: [],
+    commandsRun: [],
+    knownIssues: [],
+  }));
 } else {
   const prompt = arg ?? (await Array.fromAsync(process.stdin)).map((chunk) => chunk.toString()).join('');
   if (mode === 'plan') {

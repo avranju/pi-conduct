@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,8 @@ import { it } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { runCoder, runReviewer } from "../src/agents.js";
 import { mergeConfig, roleConfigErrors } from "../src/config.js";
-import { runExternalCommand, EXTERNAL_OUTPUT_LIMIT } from "../src/external.js";
+import { runExternalCommand, EXTERNAL_OUTPUT_LIMIT, MAX_EXTERNAL_ARGV_PROMPT_BYTES } from "../src/external.js";
+import { extractExternalHandoff } from "../src/handoffs.js";
 import { createWorkflowAgentServices } from "../src/runtime.js";
 import type { ConductConfig, ExternalCommandConfig } from "../src/schemas.js";
 import { tempDirectory, testConfig } from "./helpers.js";
@@ -94,4 +96,135 @@ it("cancels a process group even when the grandchild ignores TERM and has no out
     await running;
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+it("extracts the last valid handoff JSON from noisy external stdout", async () => {
+  const config: ConductConfig = testConfig();
+  const ctx = { cwd: process.cwd() } as ExtensionCommandContext;
+  for (const mode of ["noisy-log", "noisy-fence"] as const) {
+    config.models.reviewer = command(mode);
+    const result = await runReviewer("review this", config, ctx);
+    assert.equal(result.valid, true, result.errors?.join("; "));
+    assert.equal(result.review.status, "approved");
+  }
+
+  // When an earlier valid fenced JSON is followed by a newer bare valid JSON, the last valid object wins.
+  const earlier = JSON.stringify({ status: "needs_changes", summary: "draft", findings: [], testsToRun: [], riskNotes: [] });
+  const final = JSON.stringify({ status: "approved", summary: "final", findings: [], testsToRun: [], riskNotes: [] });
+  const extracted = extractExternalHandoff("reviewer", `\`\`\`json\n${earlier}\n\`\`\`\nUpdated:\n${final}`);
+  assert.equal(extracted.valid, true);
+  assert.equal(extracted.output?.status, "approved");
+  assert.equal(extracted.output?.summary, "final");
+
+  // If the last parsed JSON object fails validation, never fall back to an earlier valid object
+  // (e.g. an echoed prompt or earlier review report).
+  const malformedFinal = `{"status":"approved","summary":"x"}`;
+  const rejectedBare = extractExternalHandoff("reviewer", `${earlier}\n...work...\n${malformedFinal}`);
+  assert.equal(rejectedBare.valid, false);
+  assert.ok(rejectedBare.errors.length > 0);
+  const rejectedFenced = extractExternalHandoff("reviewer", `\`\`\`json\n${earlier}\n\`\`\`\n\`\`\`json\n${malformedFinal}\n\`\`\``);
+  assert.equal(rejectedFenced.valid, false);
+  const rejectedMixed = extractExternalHandoff("reviewer", `\`\`\`json\n${earlier}\n\`\`\`\n${malformedFinal}`);
+  assert.equal(rejectedMixed.valid, false);
+
+  // Pathological trailing `}` characters after a valid object should still parse quickly.
+  const pathological = extractExternalHandoff("reviewer", `${final}\n${"}".repeat(200_000)}`);
+  assert.equal(pathological.valid, true);
+  assert.equal(pathological.output?.status, "approved");
+});
+
+it("kills leftover background processes on normal exit, including ones holding stdout open", { skip: process.platform === "win32" }, async () => {
+  for (const mode of ["bg-stdout", "bg-ignore"] as const) {
+    const cwd = tempDirectory();
+    const heartbeat = path.join(cwd, "heartbeat");
+    try {
+      const started = Date.now();
+      const result = await runExternalCommand({ ...command(mode, heartbeat), timeoutMs: 15_000 }, cwd, "");
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.failure, undefined);
+      assert.ok(Date.now() - started < 10_000, `${mode} should not wait for full timeout`);
+      const parsed = extractExternalHandoff("coder", result.stdout);
+      assert.equal(parsed.valid, true);
+      assert.equal(parsed.output?.summary, "Done with background child");
+      if (fs.existsSync(heartbeat)) {
+        const size = fs.statSync(heartbeat).size;
+        await sleep(150);
+        assert.equal(fs.statSync(heartbeat).size, size, `${mode} background child should be dead`);
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+it("kills active external process groups when the parent Node process exits", { skip: process.platform === "win32" }, async () => {
+  const cwd = tempDirectory();
+  const heartbeat = path.join(cwd, "heartbeat");
+  const externalModule = new URL("../src/external.ts", import.meta.url).href;
+  const driver = `
+    import fs from "node:fs";
+    import { setTimeout as sleep } from "node:timers/promises";
+    import { runExternalCommand } from ${JSON.stringify(externalModule)};
+    void runExternalCommand({ command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(fixtureCli)}, "hang", ${JSON.stringify(heartbeat)}], timeoutMs: 30000 }, ${JSON.stringify(cwd)}, "");
+    for (let i = 0; i < 150 && !fs.existsSync(${JSON.stringify(heartbeat)}); i++) await sleep(20);
+    process.exit(1);
+  `;
+  try {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", driver], { cwd: process.cwd(), stdio: "pipe" });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", () => resolve());
+    });
+    assert.ok(fs.existsSync(heartbeat), `heartbeat should have been created before parent exit (stderr: ${stderr})`);
+    await sleep(60);
+    const size = fs.statSync(heartbeat).size;
+    await sleep(150);
+    assert.equal(fs.statSync(heartbeat).size, size, "exit hook should have killed the external process group");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("kills active external process groups when the parent Node process receives SIGTERM", { skip: process.platform === "win32" }, async () => {
+  const cwd = tempDirectory();
+  const heartbeat = path.join(cwd, "heartbeat");
+  const externalModule = new URL("../src/external.ts", import.meta.url).href;
+  const driver = `
+    import { runExternalCommand } from ${JSON.stringify(externalModule)};
+    await runExternalCommand({ command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(fixtureCli)}, "hang", ${JSON.stringify(heartbeat)}], timeoutMs: 30000 }, ${JSON.stringify(cwd)}, "");
+  `;
+  try {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", driver], { cwd: process.cwd(), stdio: "pipe" });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    for (let i = 0; i < 150 && !fs.existsSync(heartbeat); i++) await sleep(20);
+    assert.ok(fs.existsSync(heartbeat), `heartbeat should have been created before SIGTERM (stderr: ${stderr})`);
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    child.kill("SIGTERM");
+    const result = await exit;
+    assert.equal(result.signal, "SIGTERM");
+    await sleep(60);
+    const size = fs.statSync(heartbeat).size;
+    await sleep(150);
+    assert.equal(fs.statSync(heartbeat).size, size, "signal handler should have killed the external process group");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("rejects oversized argv prompts with an actionable error while allowing large stdin prompts", async () => {
+  const oversized = "a".repeat(MAX_EXTERNAL_ARGV_PROMPT_BYTES + 1024);
+  const argvResult = await runExternalCommand(command("echo", "--prompt={prompt}"), process.cwd(), oversized);
+  assert.match(argvResult.failure ?? "", /too large for argv/i);
+  assert.match(argvResult.failure ?? "", /stdin/i);
+  assert.equal(argvResult.exitCode, null);
+
+  const stdinResult = await runExternalCommand(command("echo"), process.cwd(), oversized);
+  assert.equal(stdinResult.exitCode, 0);
+  assert.equal(stdinResult.failure, undefined);
 });

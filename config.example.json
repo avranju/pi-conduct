@@ -68,6 +68,7 @@
     "keepDiffs": true
   },
   "keybindings": {
-    "liveOutput": ["f12"]
+    "liveOutput": ["f12"],
+    "pause": ["ctrl+alt+p"]
   }
 }

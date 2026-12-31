@@ -5,10 +5,66 @@ import { performance } from "node:perf_hooks";
 import type { ExternalCommandConfig } from "./schemas.js";
 
 export const EXTERNAL_OUTPUT_LIMIT = 256 * 1024; // Bytes per stream, excluding the marker.
+export const MAX_EXTERNAL_ARGV_PROMPT_BYTES = 100 * 1024; // Stay safely under Linux's 128 KiB MAX_ARG_STRLEN.
 export const DEFAULT_EXTERNAL_TIMEOUT_MS = 60 * 60 * 1000;
 const KILL_GRACE_MS = 1_000;
 const PROMPT = "{prompt}";
 const windows = process.platform === "win32";
+
+const activeExternalPids = new Set<number>();
+let exitHookRegistered = false;
+const CLEANUP_SIGNALS: NodeJS.Signals[] = windows
+  ? ["SIGINT", "SIGTERM", "SIGBREAK"]
+  : ["SIGINT", "SIGTERM", "SIGHUP"];
+const signalHandlers = new Map<NodeJS.Signals, () => void>();
+
+function unregisterSignalHandlers(): void {
+  for (const [sig, handler] of signalHandlers) {
+    process.off(sig, handler);
+  }
+  signalHandlers.clear();
+}
+
+function cleanupActiveExternalProcesses(): void {
+  for (const pid of activeExternalPids) {
+    try {
+      if (!windows) process.kill(-pid, "SIGKILL");
+      else process.kill(pid, "SIGKILL");
+    } catch { /* Process or group already exited. */ }
+  }
+  activeExternalPids.clear();
+  unregisterSignalHandlers();
+}
+
+function registerSignalHandlers(): void {
+  if (signalHandlers.size > 0) return;
+  for (const sig of CLEANUP_SIGNALS) {
+    const handler = () => {
+      cleanupActiveExternalProcesses();
+      // Only re-raise when no other listener (such as Pi's graceful shutdown) owns this signal.
+      const soleListener = process.listenerCount(sig) <= 1;
+      unregisterSignalHandlers();
+      if (soleListener) {
+        try { process.kill(process.pid, sig); } catch { process.exit(1); }
+      }
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+}
+
+function trackExternalPid(pid: number): () => void {
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.on("exit", cleanupActiveExternalProcesses);
+  }
+  activeExternalPids.add(pid);
+  registerSignalHandlers();
+  return () => {
+    activeExternalPids.delete(pid);
+    if (activeExternalPids.size === 0) unregisterSignalHandlers();
+  };
+}
 
 function commandEnv(overrides: ExternalCommandConfig["env"]): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = Object.assign(Object.create(null), process.env);
@@ -89,6 +145,13 @@ export interface ExternalTranscript {
   cancelled?: boolean;
 }
 
+export type ExternalRunDiagnostics = Omit<ExternalTranscript, "stdout">;
+
+export function toExternalDiagnostics(transcript: ExternalTranscript): ExternalRunDiagnostics {
+  const { stdout: _stdout, ...diagnostics } = transcript;
+  return diagnostics;
+}
+
 export async function runExternalCommand(
   config: ExternalCommandConfig, cwd: string, prompt: string, signal?: AbortSignal,
 ): Promise<ExternalTranscript> {
@@ -104,14 +167,31 @@ export async function runExternalCommand(
   const executable = resolveExecutable(program, cwd, env);
   if (!executable) return { ...record, failure: `Executable not found or not executable: ${program}` };
 
+  const expandedArgs = argvPrompt ? args.map((arg) => arg.replaceAll(PROMPT, () => prompt)) : args;
+  if (argvPrompt) {
+    for (const arg of expandedArgs) {
+      const bytes = Buffer.byteLength(arg, "utf8");
+      if (bytes > MAX_EXTERNAL_ARGV_PROMPT_BYTES) {
+        return {
+          ...record,
+          durationMs: Math.round(performance.now() - started),
+          failure: `Prompt argument is too large for argv (${bytes} bytes; limit ${MAX_EXTERNAL_ARGV_PROMPT_BYTES} bytes). Remove "{prompt}" from command args to deliver the prompt via stdin instead.`,
+        };
+      }
+    }
+  }
+
   const stdout = new CapturedOutput();
   const stderr = new CapturedOutput();
   const timeoutMs = config.timeoutMs ?? DEFAULT_EXTERNAL_TIMEOUT_MS;
   try {
-    const child = spawn(executable, argvPrompt ? args.map((arg) => arg.replaceAll(PROMPT, () => prompt)) : args,
+    const child = spawn(executable, expandedArgs,
       { cwd, env, shell: false, detached: !windows, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const untrack = child.pid ? trackExternalPid(child.pid) : undefined;
     await new Promise<void>((resolve) => {
+      let exited = false;
       let closed = false;
+      let finished = false;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const sendSignal = (kind: NodeJS.Signals | 0): boolean => {
         if (!child.pid) return false;
@@ -121,13 +201,16 @@ export async function runExternalCommand(
         } catch { return false; }
       };
       const finish = () => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timeout);
         clearTimeout(killTimer);
         signal?.removeEventListener("abort", abort);
+        untrack?.();
         resolve();
       };
       const stop = () => {
-        if (killTimer) return;
+        if (killTimer || finished) return;
         sendSignal("SIGTERM");
         killTimer = setTimeout(() => {
           sendSignal("SIGKILL");
@@ -150,11 +233,27 @@ export async function runExternalCommand(
       child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
       child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stdin.on("error", () => { /* The child may exit or not read stdin. Use its exit status. */ });
-      child.once("error", (error) => { record.failure ??= error.message; });
-      child.once("close", (code, exitSignal) => {
-        closed = true;
+      child.once("error", (error) => {
+        const err = error as NodeJS.ErrnoException;
+        record.failure ??= err.code === "E2BIG"
+          ? `${err.message}. Remove "{prompt}" from command args to deliver the prompt via stdin instead.`
+          : err.message;
+        if (!child.pid) finish();
+      });
+      child.once("exit", (code, exitSignal) => {
+        exited = true;
         record.exitCode = code;
         record.signal = exitSignal;
+        // Kill leftover background processes in the process group once the main process exits
+        // so orphans cannot keep editing files or hold stdout open until the full timeout.
+        if (!windows && !killTimer && sendSignal(0)) stop();
+      });
+      child.once("close", (code, exitSignal) => {
+        closed = true;
+        if (!exited) {
+          record.exitCode = code;
+          record.signal = exitSignal;
+        }
         // The leader can exit on TERM while a grandchild (even one without pipes) ignores it.
         if (!killTimer || !sendSignal(0)) finish();
       });

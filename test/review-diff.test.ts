@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { it } from "node:test";
 import type { Exec } from "../src/git.js";
-import { collectReviewDiff } from "../src/review-diff.js";
+import { cleanupReviewObjects, collectReviewDiff } from "../src/review-diff.js";
 import { tempDirectory } from "./helpers.js";
 
 it("compares the actual successive worktrees, including untracked files and reversions, without touching the index", async () => {
@@ -50,5 +50,24 @@ it("compares the actual successive worktrees, including untracked files and reve
     assert.deepEqual(fs.readFileSync(path.join(cwd, ".git/index")), index);
     assert.equal((await collectReviewDiff(exec, root, "unused", second.tree)).text, "");
     assert.equal((await collectReviewDiff(exec, root, "fallback", "invalid tree")).text, "fallback");
+
+    // Advancing to a third snapshot prunes the first snapshot so at most baseline + current remain.
+    write("untracked space.txt", "untracked third\n");
+    const third = await collectReviewDiff(exec, root, "unused", second.tree);
+    assert.equal(third.kind, "incremental", third.note);
+    const snapshotDirs = fs.readdirSync(path.join(root, "review-objects")).filter((name) => name.startsWith("tree-"));
+    assert.ok(snapshotDirs.length <= 2, `expected <= 2 snapshot dirs, got ${snapshotDirs.length}`);
+    assert.ok(!snapshotDirs.includes(`tree-${first.tree}`));
+
+    // Oversized modified/untracked files skip snapshotting and fall back cleanly.
+    write("big.bin", "z".repeat(2048));
+    const skipped = await collectReviewDiff(exec, root, "base fallback", third.tree, undefined, 1024);
+    assert.equal(skipped.kind, "base");
+    assert.equal(skipped.text, "base fallback");
+    assert.match(skipped.note ?? "", /snapshot size limit/);
+
+    // Terminal cleanup removes review-objects completely.
+    await cleanupReviewObjects(root);
+    assert.equal(fs.existsSync(path.join(root, "review-objects")), false);
   } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });

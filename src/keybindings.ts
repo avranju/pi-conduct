@@ -1,6 +1,7 @@
 import { matchesKey, type KeyId } from "@earendil-works/pi-tui";
 import {
   DEFAULT_LIVE_OUTPUT_KEYBINDING,
+  DEFAULT_PAUSE_KEYBINDING,
   type ConductConfig,
 } from "./schemas.js";
 
@@ -27,6 +28,13 @@ export function getLiveOutputKeybindings(config?: Partial<ConductConfig>): KeyId
     (config as { keybindings?: { liveOutput?: unknown } } | undefined)?.keybindings?.liveOutput,
   );
   return configured.length > 0 ? configured : [DEFAULT_LIVE_OUTPUT_KEYBINDING as KeyId];
+}
+
+export function getPauseKeybindings(config?: Partial<ConductConfig>): KeyId[] {
+  const configured = normalizeKeybindingList(
+    (config as { keybindings?: { pause?: unknown } } | undefined)?.keybindings?.pause,
+  );
+  return configured.length > 0 ? configured : [DEFAULT_PAUSE_KEYBINDING as KeyId];
 }
 
 export function matchesAnyKey(data: string, keys: readonly KeyId[]): boolean {

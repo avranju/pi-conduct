@@ -3,13 +3,13 @@ import * as path from "node:path";
 import { SessionManager, type AgentSession, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createRoleSession, disposeRoleSession, wireAbort } from "./agents.js";
 import { getIterationDir, readJson, type RunDirectory } from "./artifacts.js";
-import { createHandoff, extractHandoff, stdoutHandoffPrompt } from "./handoffs.js";
+import { createHandoff, extractExternalHandoff, stdoutHandoffPrompt } from "./handoffs.js";
 import { runExternalCommand, type ExternalTranscript } from "./external.js";
 import { ROLE_TOOLS, type WorkflowAgentServices } from "./runtime.js";
-import { isExternalRole, type ConductConfig, type ReviewResult } from "./schemas.js";
+import { DEFAULT_PAUSE_KEYBINDING, isExternalRole, type ConductConfig, type ReviewResult } from "./schemas.js";
 import { validateRoleOutput } from "./validation.js";
 
-export const REVIEW_PAUSE_KEY = "ctrl+alt+p";
+export const REVIEW_PAUSE_KEY = DEFAULT_PAUSE_KEYBINDING;
 
 export interface PauseTurn {
   instruction: string;
@@ -24,22 +24,45 @@ export interface PausedReview {
   turns: PauseTurn[];
   /** Committed on the structured resume signal, before publishing review.json or starting a coder. */
   decision?: ReviewResult;
+  /** Explicitly chosen by the human to override minor-finding cutoff or grant one extra iteration. */
+  allowExtraIteration?: boolean;
+}
+
+export interface PauseContext {
+  iteration: number;
+  maxIterations: number;
+  minorFindingIterationCutoff: number;
+}
+
+export interface PauseResumeOptions {
+  allowExtraIteration?: boolean;
 }
 
 export interface PauseDialog {
   readonly data: PausedReview;
-  send(instruction: string): Promise<void>;
-  resume(): Promise<void>;
+  readonly context?: PauseContext;
+  send(instruction: string, signal?: AbortSignal): Promise<void>;
+  resume(signal?: AbortSignal, options?: PauseResumeOptions): Promise<void>;
 }
 
 /** A view returns when the user chooses to continue or leave the run saved. */
 export type PauseView = (dialog: PauseDialog, signal?: AbortSignal) => Promise<void>;
 
 export class ReviewPauseControl {
-  requested = false;
+  private _requested = false;
   active = false;
+  onRequestedChange?: (requested: boolean) => void;
   constructor(readonly show: PauseView) {}
-  toggle(): boolean { return this.requested = !this.requested; }
+  get requested(): boolean { return this._requested; }
+  set requested(value: boolean) {
+    if (this._requested === value) return;
+    this._requested = value;
+    this.onRequestedChange?.(value);
+  }
+  toggle(): boolean {
+    this.requested = !this.requested;
+    return this.requested;
+  }
 }
 
 export function savePausedReview(dir: RunDirectory, iteration: number, data: PausedReview): void {
@@ -53,6 +76,7 @@ export function loadPausedReview(dir: RunDirectory, iteration: number): PausedRe
   if (data?.version !== 1 || !Number.isSafeInteger(data.reviewAttempt) || data.reviewAttempt < 1 ||
       !validateRoleOutput("reviewer", data.report).valid ||
       (data.decision !== undefined && !validateRoleOutput("reviewer", data.decision).valid) ||
+      (data.allowExtraIteration !== undefined && typeof data.allowExtraIteration !== "boolean") ||
       !Array.isArray(data.turns) || data.turns.some((turn) => !turn || typeof turn.instruction !== "string" ||
         (turn.reply !== undefined && typeof turn.reply !== "string") || (turn.error !== undefined && typeof turn.error !== "string"))) {
     throw new Error("Saved Conduct pause is invalid");
@@ -90,6 +114,7 @@ const FINALIZE = `The human used Conduct's structured Resume control. Finalize t
 export async function runReviewPause(options: {
   data: PausedReview; control: ReviewPauseControl; persist(): void; userPrompt: string;
   config: ConductConfig; ctx: ExtensionCommandContext; iteration: number; attempt: number;
+  maxIterations?: number;
   planPath?: string; services?: WorkflowAgentServices; signal?: AbortSignal;
   recordCommand?(turn: number, transcript: ExternalTranscript): void;
 }): Promise<ReviewResult | undefined> {
@@ -104,12 +129,16 @@ export async function runReviewPause(options: {
   let firstPrompt = true;
   let finalizing = false;
   let inFlight: Promise<void> | undefined;
-  const getSession = async () => {
+  const combineSignals = (turnSignal?: AbortSignal): AbortSignal | undefined => {
+    if (signal && turnSignal) return AbortSignal.any([signal, turnSignal]);
+    return turnSignal ?? signal;
+  };
+  const getSession = async (turnSignal?: AbortSignal) => {
     if (session) return session;
     if (isExternalRole(backend)) throw new Error("External reviewers do not use an SDK pause session");
     session = await createRoleSession(ctx.cwd, backend, ROLE_TOOLS.reviewer, config.safety, {
       agentDir: services?.agentDir, modelRuntime: services?.modelRuntime, settings: services?.settings,
-      role: "reviewer", config, signal, projectTrusted: services?.projectTrusted ?? ctx.isProjectTrusted(),
+      role: "reviewer", config, signal: combineSignals(turnSignal), projectTrusted: services?.projectTrusted ?? ctx.isProjectTrusted(),
       sessionManager: services?.createSessionManager?.() ?? SessionManager.inMemory(ctx.cwd),
       customTools: [{ ...handoff.tool, async execute(...args) {
         if (!finalizing) throw new Error("Conduct must receive the structured Resume control before finalizing the review");
@@ -120,9 +149,11 @@ export async function runReviewPause(options: {
     unwire = wireAbort(session, signal);
     return session;
   };
-  const prompt = async (text: string, finalize: boolean): Promise<string> => {
-    signal?.throwIfAborted();
-    const reviewer = await getSession();
+  const prompt = async (text: string, finalize: boolean, turnSignal?: AbortSignal): Promise<string> => {
+    const combined = combineSignals(turnSignal);
+    combined?.throwIfAborted();
+    const reviewer = await getSession(turnSignal);
+    const unwireTurn = wireAbort(reviewer, turnSignal);
     const tools = reviewer.getActiveToolNames();
     finalizing = finalize;
     if (finalize) reviewer.setActiveToolsByName(["submit_review"]);
@@ -132,15 +163,22 @@ export async function runReviewPause(options: {
       firstPrompt = false;
       await reviewer.prompt(content);
       signal?.throwIfAborted();
+      if (turnSignal?.aborted) throw new Error("cancelled");
       if (reviewer.state.errorMessage) throw new Error(reviewer.state.errorMessage);
       return reviewer.getLastAssistantText() ?? "";
+    } catch (error) {
+      if (turnSignal?.aborted && !signal?.aborted) throw new Error("cancelled");
+      throw error;
     } finally {
+      unwireTurn();
       finalizing = false;
       if (finalize) reviewer.setActiveToolsByName(tools);
     }
   };
-  const externalPrompt = async (text: string, finalize: boolean): Promise<string> => {
+  const externalPrompt = async (text: string, finalize: boolean, turnSignal?: AbortSignal): Promise<string> => {
     if (!isExternalRole(backend)) throw new Error("No external reviewer is configured");
+    const combined = combineSignals(turnSignal);
+    combined?.throwIfAborted();
     // The generic CLI owns its session. Restore the conversation in each invocation, but give
     // only the current instruction as work to perform. Older or interrupted actions are history.
     const conversation = finalize ? data.turns : data.turns.slice(0, -1);
@@ -148,10 +186,11 @@ export async function runReviewPause(options: {
     const request = finalize ? stdoutHandoffPrompt("reviewer", content)
       : `${content}\n\nReply to the human in plain text on stdout. Send diagnostics to stderr.`;
     const turn = ++externalTurn;
-    const transcript = await runExternalCommand(backend, ctx.cwd, request, signal);
+    const transcript = await runExternalCommand(backend, ctx.cwd, request, combined);
     options.recordCommand?.(turn, transcript);
     services?.usage.recordExternal("reviewer", `iteration ${iteration} review pause · attempt ${attempt} · turn ${turn}`);
     signal?.throwIfAborted();
+    if (turnSignal?.aborted) throw new Error("cancelled");
     const error = transcript.failure ?? (!transcript.stdout.trim() ? "The external reviewer returned no stdout" : undefined);
     if (error) throw new Error(`${error}${transcript.stderr ? `\nStderr (tail): ${transcript.stderr.trim().slice(-1_500)}` : ""}`);
     return transcript.stdout;
@@ -162,43 +201,60 @@ export async function runReviewPause(options: {
     inFlight = pending;
     return pending.finally(() => { inFlight = undefined; });
   };
+  const context: PauseContext = {
+    iteration,
+    maxIterations: options.maxIterations ?? config.loop.maxIterations,
+    minorFindingIterationCutoff: config.loop.minorFindingIterationCutoff,
+  };
   control.requested = false;
   control.active = true;
   try {
     await control.show({
       data,
-      send: (instruction) => exclusive(async () => {
+      context,
+      send: (instruction, turnSignal) => exclusive(async () => {
         if (!instruction.trim()) return;
         signal?.throwIfAborted();
         const turn: PauseTurn = { instruction };
         data.turns.push(turn);
         persist();
         const respond = isExternalRole(backend) ? externalPrompt : prompt;
-        try { turn.reply = await respond(`Human instruction:\n${instruction}`, false); }
-        catch (error) { turn.error = error instanceof Error ? error.message : String(error); }
+        try { turn.reply = await respond(`Human instruction:\n${instruction}`, false, turnSignal); }
+        catch (error) {
+          turn.error = turnSignal?.aborted && !signal?.aborted
+            ? "cancelled"
+            : error instanceof Error ? error.message : String(error);
+        }
         persist();
       }),
-      resume: () => exclusive(async () => {
+      resume: (turnSignal, resumeOptions) => exclusive(async () => {
         signal?.throwIfAborted();
+        if (turnSignal?.aborted) throw new Error("cancelled");
         let decision = data.report;
         if (data.turns.length) {
           let updated: ReviewResult | undefined;
           if (isExternalRole(backend)) {
-            const response = await externalPrompt(FINALIZE, true);
-            const extracted = extractHandoff("reviewer", response);
+            const response = await externalPrompt(FINALIZE, true, turnSignal);
+            const extracted = extractExternalHandoff("reviewer", response);
             if (extracted.valid && extracted.output) updated = extracted.output;
             else throw new Error(`The external reviewer returned an invalid report: ${extracted.errors.join("; ")}`);
           } else {
             handoff.clear();
-            await prompt(FINALIZE, true);
+            await prompt(FINALIZE, true, turnSignal);
             updated = handoff.value;
           }
           if (!updated) throw new Error("The reviewer did not submit a valid updated report. Try Resume again or give more instructions.");
           decision = { ...updated, deferredFindings: updated.deferredFindings ?? data.report.deferredFindings };
         }
         data.decision = decision;
+        if (resumeOptions?.allowExtraIteration) data.allowExtraIteration = true;
+        else delete data.allowExtraIteration;
         try { persist(); }
-        catch (error) { delete data.decision; throw error; }
+        catch (error) {
+          delete data.decision;
+          delete data.allowExtraIteration;
+          throw error;
+        }
       }),
     }, signal);
     return data.decision;

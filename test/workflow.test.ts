@@ -203,4 +203,80 @@ describe("synthetic model-backed workflows", () => {
       assert.ok(fs.existsSync(path.join(f.dir.root, "iteration-1", "attempt-2", "coder-transcript.json")));
     } finally { f.cleanup(); }
   });
+
+  it("only overrides minor cutoff and maxIterations when the human explicitly requests an extra iteration", async () => {
+    const minorFinding: ReviewFinding = { issue: "Minor wording", severity: "minor", expectedFix: "Polish wording", rationale: "Clarity" };
+    const draft: ReviewResult = { ...review, status: "needs_changes", approvalRationale: undefined, findings: [minorFinding] };
+
+    // 1. Just asking a question and pressing normal Ctrl+R does NOT override stop rules.
+    const questionPause = new ReviewPauseControl(async (dialog) => {
+      await dialog.send("What does finding 1 mean?");
+      await dialog.resume();
+    });
+    questionPause.toggle();
+    const q = await fixture(false, (_ctx, request) => {
+      switch (request) {
+        case 1: return [toolCall("submit_plan", plan)];
+        case 2: return [toolCall("write", { path: "work.txt", content: "after" })];
+        case 3: return [toolCall("submit_compliance", compliance)];
+        case 4: return [toolCall("submit_review", draft)];
+        case 5: return [{ type: "text", text: "It is just a minor style note." }];
+        default: return [toolCall("submit_review", draft)];
+      }
+    });
+    q.config.loop.maxIterations = 1;
+    q.config.loop.minorFindingIterationCutoff = 1;
+    try {
+      const result = await runConductWorkflow("Update work.txt", q.config, q.ctx, q.exec, "", q.dir, undefined, q.progress, undefined, q.services, questionPause);
+      assert.equal(result.success, false);
+      assert.equal(result.iterations, 1);
+      assert.match(result.reason, /minorFindingIterationCutoff/);
+    } finally { q.cleanup(); }
+
+    // 2. Explicitly opting into +1 iteration (Ctrl+N) overrides minor cutoff and grants 1 extra iteration.
+    const extendPause = new ReviewPauseControl(async (dialog) => {
+      assert.equal(dialog.context?.iteration, 1);
+      assert.equal(dialog.context?.maxIterations, 1);
+      await dialog.send("Please have the coder fix finding 1 anyway.");
+      await dialog.resume(undefined, { allowExtraIteration: true });
+    });
+    extendPause.toggle();
+    const f = await fixture(false, (_ctx, request) => {
+      switch (request) {
+        case 1: return [toolCall("submit_plan", plan)];
+        case 2: return [toolCall("write", { path: "work.txt", content: "after" })];
+        case 3: return [toolCall("submit_compliance", compliance)];
+        case 4: return [toolCall("submit_review", draft)];
+        case 5: return [{ type: "text", text: "Understood, I will keep finding 1 for the coder." }];
+        case 6: return [toolCall("submit_review", draft)];
+        case 7: return [toolCall("submit_compliance", compliance)];
+        default: return [toolCall("submit_review", review)];
+      }
+    });
+    f.config.loop.maxIterations = 1;
+    f.config.loop.minorFindingIterationCutoff = 1;
+    try {
+      const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services, extendPause);
+      assert.equal(result.success, true);
+      assert.equal(result.iterations, 2);
+      assert.equal(fs.existsSync(path.join(f.dir.root, "review-objects")), false);
+    } finally { f.cleanup(); }
+  });
+
+  it("saves external run diagnostics even when keepTranscripts is false", async () => {
+    const f = await fixture(false, undefined, true);
+    f.config.artifacts.keepTranscripts = false;
+    try {
+      const result = await runConductWorkflow("Update work.txt", f.config, f.ctx, f.exec, "", f.dir, undefined, f.progress, undefined, f.services);
+      assert.equal(result.success, true);
+      const iteration = path.join(f.dir.root, "iteration-1");
+      assert.equal(fs.existsSync(path.join(iteration, "coder-transcript.json")), false);
+      const diag = JSON.parse(fs.readFileSync(path.join(iteration, "coder-external-run.json"), "utf8"));
+      assert.equal(diag.backend, "external");
+      assert.equal(diag.exitCode, 0);
+      assert.equal(typeof diag.durationMs, "number");
+      assert.match(diag.stderr, /fixture stderr/);
+      assert.equal("stdout" in diag, false);
+    } finally { f.cleanup(); }
+  });
 });

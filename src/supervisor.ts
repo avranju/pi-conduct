@@ -12,7 +12,7 @@ import type {
 import { emptyRunState, isExternalRole, type AgentRole } from "./schemas.js";
 import type { RunDirectory } from "./artifacts.js";
 import { ConductProgress, notify } from "./ui.js";
-import { getLiveOutputKeybindings } from "./keybindings.js";
+import { getLiveOutputKeybindings, getPauseKeybindings } from "./keybindings.js";
 import {
   runPlanner,
   runCoder,
@@ -29,7 +29,7 @@ import {
 } from "./checks.js";
 import type { Exec } from "./git.js";
 import { collectGitDiff, collectModifiedFiles, fingerprintWorkspace } from "./git.js";
-import { collectReviewDiff } from "./review-diff.js";
+import { cleanupReviewObjects, collectReviewDiff } from "./review-diff.js";
 import {
   savePlannerPrompt,
   savePlanRaw,
@@ -37,6 +37,7 @@ import {
   savePlanValidation,
   saveState,
   saveTranscript,
+  saveExternalRunDiagnostics,
   getIterationAttemptDir,
   findLatestIterationFile,
   saveCoderPrompt,
@@ -49,6 +50,7 @@ import {
   saveReview,
   saveFinalSummary,
 } from "./artifacts.js";
+import { toExternalDiagnostics } from "./external.js";
 import { buildPlannerPrompt, buildCoderPrompt, buildReviewerPrompt } from "./prompts.js";
 import { countFindings, hasNonMinorFindings, truncate } from "./utils.js";
 import { initializeRunIdentity, type ResumeWorkflowData } from "./resume.js";
@@ -79,14 +81,18 @@ export async function runConductWorkflow(
   repoContext: string,
   runDir?: RunDirectory,
   signal?: AbortSignal,
-  progress = new ConductProgress(ctx, getLiveOutputKeybindings(config)),
+  progress = new ConductProgress(ctx, getLiveOutputKeybindings(config), getPauseKeybindings(config)),
   resume?: ResumeWorkflowData,
   services?: WorkflowAgentServices,
   pause?: ReviewPauseControl,
 ): Promise<WorkflowResult> {
+  let maxIterations = resume
+    ? Math.max(config.loop.maxIterations, resume.state.maxIterations)
+    : config.loop.maxIterations;
   const state: RunState = resume
     ? {
         ...resume.state,
+        maxIterations,
         status: "running",
         attempt: resume.state.attempt + 1,
         inFlightRole: undefined,
@@ -94,7 +100,7 @@ export async function runConductWorkflow(
         interruptionKind: undefined,
         updatedAt: new Date().toISOString(),
       }
-    : emptyRunState(config.loop.maxIterations);
+    : emptyRunState(maxIterations);
 
   const updateState = (
     stage: RunStage,
@@ -200,6 +206,12 @@ export async function runConductWorkflow(
         plannerResult.transcript,
         config.artifacts.keepTranscripts,
       );
+      if (plannerResult.externalDiagnostics) {
+        saveExternalRunDiagnostics(
+          path.join(runDir.root, "planner-external-run.json"),
+          plannerResult.externalDiagnostics,
+        );
+      }
     }
     if (signal?.aborted) {
       return finishInterrupted("Workflow cancelled", "cancelled", 0);
@@ -241,7 +253,7 @@ export async function runConductWorkflow(
     ? Math.max(resume.state.iteration, 1)
     : 1;
 
-  for (let iteration = firstIteration; iteration <= config.loop.maxIterations; iteration++) {
+  for (let iteration = firstIteration; iteration <= maxIterations; iteration++) {
     if (signal?.aborted) break;
     let action: ResumeAction =
       resume && iteration === firstIteration && resume.state.resumeAction !== "planning"
@@ -260,7 +272,7 @@ export async function runConductWorkflow(
 
     if (action !== "coder") {
       progress.startStep(
-        `Resume iteration ${iteration}/${config.loop.maxIterations}`,
+        `Resume iteration ${iteration}/${maxIterations}`,
         action === "checks" ? "Re-running configured checks…" : "Restoring review inputs…",
       );
     }
@@ -270,8 +282,8 @@ export async function runConductWorkflow(
       updateState(coderStage, "coder", { iteration });
       progress.startStep(
         iteration === 1
-          ? `Implementation ${iteration}/${config.loop.maxIterations}`
-          : `Fixing review feedback ${iteration}/${config.loop.maxIterations}`,
+          ? `Implementation ${iteration}/${maxIterations}`
+          : `Fixing review feedback ${iteration}/${maxIterations}`,
         "Starting coder sub-agent…",
         modelDetails("coder"),
       );
@@ -307,6 +319,12 @@ export async function runConductWorkflow(
           coderResult.transcript,
           config.artifacts.keepTranscripts,
         );
+        if (coderResult.externalDiagnostics) {
+          saveExternalRunDiagnostics(
+            path.join(coderIterationDir, "coder-external-run.json"),
+            coderResult.externalDiagnostics,
+          );
+        }
       }
       if (signal?.aborted) {
         return finishInterrupted("Workflow cancelled", "cancelled", iteration, lastModifiedFiles, lastChecks, lastReview, lastDiffStat);
@@ -360,7 +378,10 @@ export async function runConductWorkflow(
         artifactPath,
       );
       setStatus("failed", reason);
-      if (runDir) saveFinalSummary(runDir, summary);
+      if (runDir) {
+        saveFinalSummary(runDir, summary);
+        await cleanupReviewObjects(runDir.root);
+      }
       notify(ctx, "Conduct stopped: checks failed", "warning");
       progress.finish();
       return {
@@ -384,7 +405,7 @@ export async function runConductWorkflow(
       reviewerResult = { review: pauseData.report, rawResponse: "", valid: true, transcript: "[]" };
     } else {
       updateState("reviewing", "reviewer", { iteration });
-      progress.startStep(`Review ${iteration}/${config.loop.maxIterations}`, "Starting reviewer sub-agent…", modelDetails("reviewer"));
+      progress.startStep(`Review ${iteration}/${maxIterations}`, "Starting reviewer sub-agent…", modelDetails("reviewer"));
       const reviewerNotes: string[] = [];
       if (!diff.diff.trim()) {
         reviewerNotes.push("The coder produced no git diff this iteration (no file changes detected). " +
@@ -422,6 +443,12 @@ export async function runConductWorkflow(
         saveReviewerArtifacts(reviewerIterationDir, reviewerResult.rawResponse, reviewerResult.review);
         saveTranscript(runDir, path.join(reviewerIterationDir, "reviewer-transcript.json"),
           reviewerResult.transcript, config.artifacts.keepTranscripts);
+        if (reviewerResult.externalDiagnostics) {
+          saveExternalRunDiagnostics(
+            path.join(reviewerIterationDir, "reviewer-external-run.json"),
+            reviewerResult.externalDiagnostics,
+          );
+        }
       }
       if (signal?.aborted) {
         return finishInterrupted("Workflow cancelled", "cancelled", iteration, modifiedFiles, checks, lastReview, diff.stat);
@@ -443,14 +470,19 @@ export async function runConductWorkflow(
       // Store pause.json before pointing state at it; resume will not rerun checks or review.
       await checkpoint("paused", "reviewBoundary", { status: "paused", iteration, reviewBaseline,
         reviewStatus: data.report.status, reviewFindingCount: countFindings(data.report) });
-      progress.startStep(`Review pause ${iteration}/${config.loop.maxIterations}`, "Waiting for reviewer discussion…");
+      progress.startStep(`Review pause ${iteration}/${maxIterations}`, "Waiting for reviewer discussion…");
       const decision = data.decision ?? (pause && await runReviewPause({
         data, control: pause, persist, userPrompt, config, ctx, iteration, attempt: state.attempt,
+        maxIterations,
         planPath: runDir?.planJsonPath, services, signal,
         recordCommand: runDir && ((turn, transcript) => {
           const directory = getIterationAttemptDir(runDir, iteration, state.attempt);
           saveTranscript(runDir, path.join(directory, `review-pause-command-${turn}.json`),
             JSON.stringify(transcript, null, 2), config.artifacts.keepTranscripts);
+          saveExternalRunDiagnostics(
+            path.join(directory, `review-pause-external-run-${turn}.json`),
+            toExternalDiagnostics(transcript),
+          );
         }),
       }));
       if (!decision || signal?.aborted) {
@@ -473,6 +505,9 @@ export async function runConductWorkflow(
     const hasBlockingFindings = reviewerResult.review.findings.some(
       (f) => f.severity === "blocking",
     );
+    const allowExtraIteration =
+      pauseData?.allowExtraIteration === true &&
+      reviewerResult.review.status === "needs_changes";
 
     // --- Stop condition: success (§6.1) ---
     if (
@@ -490,7 +525,10 @@ export async function runConductWorkflow(
         artifactPath,
       );
       setStatus("completed");
-      if (runDir) saveFinalSummary(runDir, summary);
+      if (runDir) {
+        saveFinalSummary(runDir, summary);
+        await cleanupReviewObjects(runDir.root);
+      }
       notify(ctx, "Conduct completed successfully", "info");
       progress.finish();
       return {
@@ -517,7 +555,10 @@ export async function runConductWorkflow(
         artifactPath,
       );
       setStatus("needsUserIntervention", reason);
-      if (runDir) saveFinalSummary(runDir, summary);
+      if (runDir) {
+        saveFinalSummary(runDir, summary);
+        await cleanupReviewObjects(runDir.root);
+      }
       notify(ctx, `Conduct blocked: ${reviewerResult.review.summary}`, "warning");
       progress.finish();
       return {
@@ -534,6 +575,7 @@ export async function runConductWorkflow(
 
     // --- Stop condition: minor-only findings past cutoff (bounds polish loops) ---
     if (
+      !allowExtraIteration &&
       reviewerResult.review.status === "needs_changes" &&
       !hasNonMinorFindings(reviewerResult.review) &&
       iteration >= config.loop.minorFindingIterationCutoff
@@ -549,7 +591,10 @@ export async function runConductWorkflow(
         artifactPath,
       );
       setStatus("completed", reason);
-      if (runDir) saveFinalSummary(runDir, summary);
+      if (runDir) {
+        saveFinalSummary(runDir, summary);
+        await cleanupReviewObjects(runDir.root);
+      }
       notify(ctx, "Conduct stopped: only minor findings remain", "warning");
       progress.finish();
       return {
@@ -565,40 +610,49 @@ export async function runConductWorkflow(
     }
 
     // --- Stop condition: max iterations (§6.1) ---
-    if (iteration >= config.loop.maxIterations) {
-      const reason = `Max iterations reached (${config.loop.maxIterations})`;
-      const summary = buildMaxIterationsSummary(
-        userPrompt,
-        plan,
-        coderResult.compliance,
-        checks,
-        reviewerResult.review,
-        { stat: diff.stat, modifiedFiles },
-        artifactPath,
-      );
-      setStatus("failed", reason);
-      if (runDir) saveFinalSummary(runDir, summary);
-      notify(
-        ctx,
-        `Conduct stopped: max iterations (${config.loop.maxIterations}) reached`,
-        "warning",
-      );
-      progress.finish();
-      return {
-        success: false,
-        reason,
-        iterations: iteration,
-        modifiedFiles,
-        summary,
-        artifactPath,
-        lastChecks: checks,
-        lastReview: reviewerResult.review,
-      };
+    if (iteration >= maxIterations) {
+      if (allowExtraIteration) {
+        // The human explicitly opted into one more fix iteration during the final-iteration pause.
+        maxIterations = iteration + 1;
+        state.maxIterations = maxIterations;
+      } else {
+        const reason = `Max iterations reached (${maxIterations})`;
+        const summary = buildMaxIterationsSummary(
+          userPrompt,
+          plan,
+          coderResult.compliance,
+          checks,
+          reviewerResult.review,
+          { stat: diff.stat, modifiedFiles },
+          artifactPath,
+        );
+        setStatus("failed", reason);
+        if (runDir) {
+          saveFinalSummary(runDir, summary);
+          await cleanupReviewObjects(runDir.root);
+        }
+        notify(
+          ctx,
+          `Conduct stopped: max iterations (${maxIterations}) reached`,
+          "warning",
+        );
+        progress.finish();
+        return {
+          success: false,
+          reason,
+          iterations: iteration,
+          modifiedFiles,
+          summary,
+          artifactPath,
+          lastChecks: checks,
+          lastReview: reviewerResult.review,
+        };
+      }
     }
 
     // --- Continue to next iteration ---
     lastChecks = checks;
-    await checkpoint("fixing", "coder", { status: "running", iteration: iteration + 1 });
+    await checkpoint("fixing", "coder", { status: "running", iteration: iteration + 1, maxIterations });
   }
 
   // Loop exited without a verdict (e.g. aborted).
@@ -624,7 +678,10 @@ export async function runConductWorkflow(
     artifactPath,
   );
   setStatus("failed", reason);
-  if (runDir) saveFinalSummary(runDir, summary);
+  if (runDir) {
+    saveFinalSummary(runDir, summary);
+    await cleanupReviewObjects(runDir.root);
+  }
   progress.finish();
   return {
     success: false,

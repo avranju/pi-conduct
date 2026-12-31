@@ -466,9 +466,12 @@ export interface ArtifactConfig {
 export interface KeybindingConfig {
   /** Key(s) that open or close the live sub-agent output view. */
   liveOutput: string[];
+  /** Key(s) that toggle a review-boundary pause request. */
+  pause: string[];
 }
 
 export const DEFAULT_LIVE_OUTPUT_KEYBINDING = process.platform === "darwin" ? "f12" : "ctrl+alt+d";
+export const DEFAULT_PAUSE_KEYBINDING = "ctrl+alt+p";
 
 // --- Extension Config ---
 
@@ -550,6 +553,7 @@ export const DEFAULT_CONFIG: ConductConfig = {
   },
   keybindings: {
     liveOutput: [DEFAULT_LIVE_OUTPUT_KEYBINDING],
+    pause: [DEFAULT_PAUSE_KEYBINDING],
   },
 };
 

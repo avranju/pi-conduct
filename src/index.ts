@@ -40,8 +40,8 @@ import { createWorkflowAgentServices, type WorkflowAgentServices } from "./runti
 import { WorkflowOwner, type ActiveWorkflow } from "./lifecycle.js";
 import { publishResult, registerResultRenderer } from "./results.js";
 import { formatUsage } from "./usage.js";
-import { getLiveOutputKeybindings, matchesAnyKey } from "./keybindings.js";
-import { REVIEW_PAUSE_KEY, ReviewPauseControl } from "./pause.js";
+import { getLiveOutputKeybindings, getPauseKeybindings, matchesAnyKey } from "./keybindings.js";
+import { ReviewPauseControl } from "./pause.js";
 import { createPauseView } from "./pause-ui.js";
 
 // ============================================================================
@@ -243,8 +243,10 @@ export default function conductExtension(pi: ExtensionAPI) {
     const controller = activeRun.controller;
     let services: WorkflowAgentServices | undefined;
     const liveOutputKeybindings = getLiveOutputKeybindings(config);
-    const progress = new ConductProgress(ctx, liveOutputKeybindings);
+    const pauseKeybindings = getPauseKeybindings(config);
+    const progress = new ConductProgress(ctx, liveOutputKeybindings, pauseKeybindings);
     const pause = new ReviewPauseControl(createPauseView(ctx));
+    pause.onRequestedChange = (requested) => progress.setPauseRequested(requested);
     activeProgress = progress;
     activeRun.addCleanup(() => {
       progress.clear();
@@ -303,7 +305,7 @@ export default function conductExtension(pi: ExtensionAPI) {
     });
     activeRun.addCleanup(cancelOnEscape);
     const togglePause = ctx.ui.onTerminalInput((data) => {
-      if (isKeyRelease(data) || pause.active || cancellationConfirmationOpen || !matchesAnyKey(data, [REVIEW_PAUSE_KEY])) return;
+      if (isKeyRelease(data) || pause.active || cancellationConfirmationOpen || !matchesAnyKey(data, pauseKeybindings)) return;
       ctx.ui.notify(pause.toggle() ? "Conduct will pause at the next review boundary" : "Conduct pause request cleared", "info");
       return { consume: true };
     });

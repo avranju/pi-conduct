@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ConductConfig, RoleConfig } from "./schemas.js";
-import { AGENT_ROLES, DEFAULT_CONFIG, DEFAULT_LIVE_OUTPUT_KEYBINDING, isExternalRole } from "./schemas.js";
+import { AGENT_ROLES, DEFAULT_CONFIG, DEFAULT_LIVE_OUTPUT_KEYBINDING, DEFAULT_PAUSE_KEYBINDING, isExternalRole } from "./schemas.js";
 import { normalizeKeybindingList } from "./keybindings.js";
 import { projectConfigPath, userConfigPath } from "./consent.js";
 
@@ -197,10 +197,13 @@ export function validateConfig(config: ConductConfig): string[] {
     }
   }
 
-  const rawKeybindings = (config as { keybindings?: { liveOutput?: unknown } }).keybindings;
+  const rawKeybindings = (config as { keybindings?: { liveOutput?: unknown; pause?: unknown } }).keybindings;
   if (!rawKeybindings || typeof rawKeybindings !== "object") {
-    warnings.push("WARNING: Missing keybindings config, using platform default live output shortcut");
-    config.keybindings = { liveOutput: [DEFAULT_LIVE_OUTPUT_KEYBINDING] };
+    warnings.push("WARNING: Missing keybindings config, using platform default shortcuts");
+    config.keybindings = {
+      liveOutput: [DEFAULT_LIVE_OUTPUT_KEYBINDING],
+      pause: [DEFAULT_PAUSE_KEYBINDING],
+    };
   } else {
     const liveOutput = normalizeKeybindingList(rawKeybindings.liveOutput);
     if (liveOutput.length === 0) {
@@ -210,6 +213,19 @@ export function validateConfig(config: ConductConfig): string[] {
       config.keybindings.liveOutput = [DEFAULT_LIVE_OUTPUT_KEYBINDING];
     } else {
       config.keybindings.liveOutput = liveOutput;
+    }
+    if (rawKeybindings.pause !== undefined) {
+      const pauseKeys = normalizeKeybindingList(rawKeybindings.pause);
+      if (pauseKeys.length === 0) {
+        warnings.push(
+          `WARNING: keybindings.pause is empty or invalid, using ${DEFAULT_PAUSE_KEYBINDING}`,
+        );
+        config.keybindings.pause = [DEFAULT_PAUSE_KEYBINDING];
+      } else {
+        config.keybindings.pause = pauseKeys;
+      }
+    } else {
+      config.keybindings.pause = [DEFAULT_PAUSE_KEYBINDING];
     }
   }
 

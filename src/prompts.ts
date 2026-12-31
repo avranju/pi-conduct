@@ -208,7 +208,7 @@ export function buildReviewerPrompt(
     `- Be specific.`,
     `- Distinguish blocking issues from minor polish.`,
     `- Do not ask for unnecessary changes.`,
-    `- Include verified fixes in resolvedFindings as exact issue strings from earlier reports. Do not mark a finding resolved just because it was not checked this time. A regression must be reported as a new finding.`,
+    `- Include verified fixes in resolvedFindings using earlier finding IDs (e.g. "R1-F2") or exact issue strings from earlier reports. Do not mark a finding resolved just because it was not checked this time. A regression must be reported as a new finding.`,
     `- Carry human-deferred findings as context only. Do not reopen them as active findings or change the disposition register in an ordinary review.`,
     `- Do not approve if configured required checks are failing, unless the failures are clearly unrelated and explain why.`,
     `- If approved, include approvalRationale.`,
@@ -265,17 +265,30 @@ function formatPlan(plan: ImplementationPlan, iteration: number, artifact?: stri
   ].join("\n");
 }
 
+function normalizeFindingText(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
 function formatReviewHistory(history: ReviewResult[], window = 3, runPath?: string): string {
   if (!history.length) return "(none - first review)";
   const firstRecent = Math.max(0, history.length - Math.min(5, Math.max(1, window)));
   const firstDigest = Math.max(0, firstRecent - 32);
   const recent: string[] = [];
-  const resolved = new Set<string>();
+  const resolvedIds = new Set<string>();
+  const resolvedIssues = new Set<string>();
   for (let i = history.length - 1; i >= firstRecent; i--) {
     const review = history[i]!;
-    const findings = review.findings.filter((finding) => !resolved.has(finding.issue));
+    const findings = review.findings
+      .map((finding, idx) => ({ id: `R${i + 1}-F${idx + 1}`, ...finding }))
+      .filter((finding) => !resolvedIds.has(finding.id) && !resolvedIssues.has(normalizeFindingText(finding.issue)));
     recent.push(`--- Review ${i + 1} ---\n${truncate(JSON.stringify({ ...review, findings, resolvedFindings: undefined, deferredFindings: undefined }, null, 2), 4_000)}`);
-    for (const issue of review.resolvedFindings ?? []) resolved.add(issue);
+    for (const entry of review.resolvedFindings ?? []) {
+      const normalized = normalizeFindingText(entry);
+      if (!normalized) continue;
+      resolvedIssues.add(normalized);
+      const idMatch = /^R(\d+)-F(\d+)(?:\b|$)/i.exec(normalized);
+      if (idMatch) resolvedIds.add(`R${idMatch[1]}-F${idMatch[2]}`);
+    }
   }
   const digests = history.slice(firstDigest, firstRecent).map((review, i) => {
     const { blocking, important, minor } = countFindings(review);

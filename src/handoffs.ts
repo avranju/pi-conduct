@@ -45,6 +45,126 @@ export function extractHandoff<R extends AgentRole>(role: R, text: string, submi
   return { output, ...validation };
 }
 
+/**
+ * External CLI agents often emit commentary, logs, or code snippets to stdout before (or after)
+ * the final handoff JSON. Locate the last JSON object that parses in stdout (using fenced JSON
+ * blocks or balanced `{ ... }` objects) and validate that object. Never fall back to an earlier
+ * valid object when a later JSON object fails validation, since echoed prompts or prior reports
+ * can contain older valid handoffs.
+ */
+export function extractExternalHandoff<R extends AgentRole>(
+  role: R,
+  text: string,
+): { output: RoleOutputs[R] | null; valid: boolean; errors: string[] } {
+  if (!text) return { output: null, valid: false, errors: ["No structured handoff was submitted"] };
+
+  const parseObject = (raw: string): Record<string, unknown> | undefined => {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Not valid JSON.
+    }
+    return undefined;
+  };
+
+  // 1. Locate the last fenced json/untagged block whose body parses as a JSON object.
+  let lastFenced: { parsed: Record<string, unknown>; end: number } | undefined;
+  const fenceRegex = /^[ \t]*```([^\n`]*)\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gm;
+  const fences: Array<{ tag: string; body: string; end: number }> = [];
+  for (const match of text.matchAll(fenceRegex)) {
+    const tag = (match[1] ?? "").trim().toLowerCase();
+    const body = match[2] ?? "";
+    const end = (match.index ?? 0) + match[0].length;
+    fences.push({ tag, body, end });
+  }
+  for (let i = fences.length - 1; i >= 0; i--) {
+    const fence = fences[i]!;
+    if (fence.tag !== "" && fence.tag !== "json") continue;
+    const parsed = parseObject(fence.body.trim());
+    if (parsed) {
+      lastFenced = { parsed, end: fence.end };
+      break;
+    }
+  }
+
+  // 2. Scan backwards for the last balanced JSON object after `lastFenced` (or across all text).
+  // Stop at the first balanced object that parses as JSON and validate only that object.
+  const minStart = lastFenced ? lastFenced.end : 0;
+  let totalOpens = 0;
+  let lastOpen = -1;
+  let lastQuote = -1;
+  for (let i = minStart; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "{") {
+      totalOpens++;
+      lastOpen = i;
+    } else if (ch === '"') {
+      lastQuote = i;
+    }
+  }
+
+  let candidate: Record<string, unknown> | undefined;
+  if (totalOpens > 0) {
+    // Past the last `{` and `"`, no string can open and no `{` can decrement depth, so at most
+    // `totalOpens` closing braces past `boundary` can ever form a balanced object.
+    const boundary = Math.max(lastOpen, lastQuote);
+    let scanEnd = text.length - 1;
+    let trailingCloses = 0;
+    for (let i = boundary + 1; i < text.length; i++) {
+      if (text[i] === "}") {
+        trailingCloses++;
+        if (trailingCloses === totalOpens) {
+          scanEnd = i;
+          break;
+        }
+      }
+    }
+
+    const maxSteps = Math.max(text.length * 8, 1_000_000);
+    let steps = 0;
+    for (let end = scanEnd; end >= minStart && steps < maxSteps; end--) {
+      if (text[end] !== "}") continue;
+      let depth = 0;
+      let inString = false;
+      for (let i = end; i >= minStart && steps < maxSteps; i--, steps++) {
+        const ch = text[i]!;
+        if (inString) {
+          if (ch === '"') {
+            let backslashes = 0;
+            for (let j = i - 1; j >= minStart && text[j] === "\\"; j--) backslashes++;
+            if (backslashes % 2 === 0) inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "}") {
+          depth++;
+          if (depth > totalOpens) break;
+        } else if (ch === "{") {
+          depth--;
+          if (depth === 0) {
+            const parsed = parseObject(text.slice(i, end + 1));
+            if (parsed) candidate = parsed;
+            break;
+          }
+        }
+      }
+      if (candidate) break;
+    }
+  }
+
+  const finalObject = candidate ?? lastFenced?.parsed;
+  if (!finalObject) {
+    return { output: null, valid: false, errors: ["No structured handoff was submitted"] };
+  }
+  const validation = validateRoleOutput(role, finalObject);
+  return { output: finalObject as unknown as RoleOutputs[R], ...validation };
+}
+
 /** One handoff channel per role session. It is intentionally unreachable from codemode. */
 export function createHandoff<R extends AgentRole>(role: R) {
   const { $schema: _draft, ...jsonSchema } = SCHEMAS[role];

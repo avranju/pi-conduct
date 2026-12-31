@@ -27,6 +27,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { formatKeybindings, matchesAnyKey } from "./keybindings.js";
+import { DEFAULT_PAUSE_KEYBINDING } from "./schemas.js";
 import { formatUsage, totalUsage, type RunUsageLedger, type UsageTotals } from "./usage.js";
 
 const WIDGET_KEY = "conduct-progress";
@@ -64,13 +65,21 @@ export class ConductProgress {
   private detailRenderTimer?: ReturnType<typeof setTimeout>;
   private activityTimer?: ReturnType<typeof setInterval>;
   private disposed = false;
+  private pauseRequested = false;
   private usageLedger?: RunUsageLedger;
   private readonly activeSessions = new Set<AgentSession>();
 
   constructor(
     private readonly ctx: ExtensionCommandContext,
     private readonly liveOutputKeybindings: KeyId[],
+    private readonly pauseKeybindings: KeyId[] = [DEFAULT_PAUSE_KEYBINDING as KeyId],
   ) {}
+
+  setPauseRequested(requested: boolean): void {
+    if (this.pauseRequested === requested) return;
+    this.pauseRequested = requested;
+    this.render();
+  }
 
   startStep(
     title: string,
@@ -346,8 +355,11 @@ export class ConductProgress {
     }
 
     if (this.currentStep()?.state === "active") {
+      const pauseHint = this.pauseRequested
+        ? theme.fg("warning", "⏸ pause requested") + theme.fg("dim", ` (${formatKeybindings(this.pauseKeybindings)} to cancel)`)
+        : theme.fg("dim", `${formatKeybindings(this.pauseKeybindings)}: pause at review`);
       lines.push(
-        theme.fg("dim", `  ${formatKeybindings(this.liveOutputKeybindings)}: live sub-agent output`),
+        theme.fg("dim", `  ${formatKeybindings(this.liveOutputKeybindings)}: live sub-agent output · `) + pauseHint,
       );
     }
 
@@ -364,7 +376,9 @@ export class ConductProgress {
     const current = this.currentStep();
     this.ctx.ui.setStatus(
       "conduct",
-      current?.state === "active" ? `Conduct: ${current.title}` : undefined,
+      current?.state === "active"
+        ? `Conduct: ${current.title}${this.pauseRequested ? " · ⏸ pause requested" : ""}`
+        : undefined,
     );
   }
 

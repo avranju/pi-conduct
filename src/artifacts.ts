@@ -9,6 +9,7 @@ import type {
   CheckGroup,
   RunState,
 } from "./schemas.js";
+import type { ExternalRunDiagnostics } from "./external.js";
 
 // ============================================================================
 // Artifact Storage (§7)
@@ -135,6 +136,14 @@ export function saveTranscript(
 ): void {
   if (!dir || !keep) return;
   writeText(filePath, transcript);
+}
+
+/** Always persist compact external command diagnostics (exit code, duration, stderr), even when keepTranscripts is false. */
+export function saveExternalRunDiagnostics(
+  filePath: string,
+  diagnostics: ExternalRunDiagnostics,
+): void {
+  writeJson(filePath, diagnostics);
 }
 
 export function getIterationDir(dir: RunDirectory, iteration: number): string {

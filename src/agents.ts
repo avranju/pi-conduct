@@ -16,8 +16,8 @@ import type {
 } from "./schemas.js";
 import { getSessionMessages } from "./usage.js";
 import { createSafeBashTool } from "./safe-bash.js";
-import { createHandoff, extractHandoff, HANDOFF_NAMES, stdoutHandoffPrompt, type RoleOutputs } from "./handoffs.js";
-import { runExternalCommand } from "./external.js";
+import { createHandoff, extractExternalHandoff, extractHandoff, HANDOFF_NAMES, stdoutHandoffPrompt, type RoleOutputs } from "./handoffs.js";
+import { runExternalCommand, toExternalDiagnostics, type ExternalRunDiagnostics } from "./external.js";
 import { isExternalRole } from "./schemas.js";
 import {
   roleExtensions, routedRoleModel, selectRoleSettings, ROLE_TOOLS,
@@ -176,6 +176,7 @@ interface RoleResult<R extends AgentRole> extends RetryableResult {
   output: RoleOutputs[R] | null;
   valid: boolean;
   transcript: string;
+  externalDiagnostics?: ExternalRunDiagnostics;
 }
 
 async function runRole<R extends AgentRole>(
@@ -190,7 +191,7 @@ async function runRole<R extends AgentRole>(
     onPrompt?.(externalPrompt, 1, 1);
     const transcript = await runExternalCommand(backend, ctx.cwd, externalPrompt, signal);
     services?.usage.recordExternal(role, label);
-    const parsed = extractHandoff(role, transcript.stdout);
+    const parsed = extractExternalHandoff(role, transcript.stdout);
     const errors = transcript.failure ? [transcript.failure] : parsed.errors;
     const stderrTail = transcript.stderr.trim().slice(-1_500);
     return {
@@ -198,6 +199,7 @@ async function runRole<R extends AgentRole>(
       valid: !transcript.failure && parsed.valid, interrupted: !!transcript.failure,
       errors: errors.length ? [`External ${role}: ${errors.join("; ")}${stderrTail ? `\nStderr (tail): ${stderrTail}` : ""}`] : undefined,
       transcript: JSON.stringify(transcript, null, 2),
+      externalDiagnostics: toExternalDiagnostics(transcript),
     };
   }
   return withTransientRetry(role, async (attempt) => {
@@ -254,6 +256,7 @@ async function runRole<R extends AgentRole>(
 export interface PlannerResult {
   rawResponse: string; plan: ImplementationPlan | null; valid: boolean;
   errors?: string[]; transcript: string; interrupted?: boolean;
+  externalDiagnostics?: ExternalRunDiagnostics;
 }
 export async function runPlanner(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
@@ -267,6 +270,7 @@ export async function runPlanner(
 export interface CoderResult {
   rawResponse: string; compliance: CoderCompliance | null; valid: boolean;
   errors?: string[]; transcript: string; interrupted?: boolean;
+  externalDiagnostics?: ExternalRunDiagnostics;
 }
 export async function runCoder(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
@@ -280,6 +284,7 @@ export async function runCoder(
 export interface ReviewerResult {
   rawResponse: string; review: ReviewResult; valid: boolean;
   errors?: string[]; transcript: string; interrupted?: boolean;
+  externalDiagnostics?: ExternalRunDiagnostics;
 }
 export async function runReviewer(
   prompt: string, config: ConductConfig, ctx: ExtensionCommandContext,
